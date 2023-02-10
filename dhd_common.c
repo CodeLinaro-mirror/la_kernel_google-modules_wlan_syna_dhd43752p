@@ -147,8 +147,12 @@ int dhd_msg_level = DHD_ERROR_VAL | DHD_EVENT_VAL
 #ifdef BOARD_HIKEY
 		| DHD_FWLOG_VAL
 #endif /* BOARD_HIKEY */
+#ifndef DHD_REDUCE_PM_LOG
+		| DHD_RPM_VAL
+#endif /* REDUCE_PM_LOG */
 	        | DHD_PKT_MON_VAL;
 int dhd_log_level = DHD_ERROR_VAL | DHD_EVENT_VAL
+		| DHD_RPM_VAL
 		| DHD_PKT_MON_VAL | DHD_FWLOG_VAL | DHD_IOVAR_MEM_VAL;
 #else
 int dbgring_msg_level = 0;
@@ -161,6 +165,7 @@ int dhd_msg_level = DHD_ERROR_VAL | DHD_FWLOG_VAL | DHD_EVENT_VAL
 #ifndef OEM_ANDROID
 	| DHD_MSGTRACE_VAL
 #endif /* OEM_ANDROID */
+	| DHD_RPM_VAL
 	| DHD_PKT_MON_VAL;
 
 int dhd_log_level = DHD_ERROR_VAL | DHD_FWLOG_VAL | DHD_EVENT_VAL
@@ -171,6 +176,7 @@ int dhd_log_level = DHD_ERROR_VAL | DHD_FWLOG_VAL | DHD_EVENT_VAL
 #ifndef OEM_ANDROID
 	| DHD_MSGTRACE_VAL
 #endif /* OEM_ANDROID */
+	| DHD_RPM_VAL
 	| DHD_PKT_MON_VAL;
 
 #endif /* DHD_DEBUGABILITY_LOG_DUMP_RING */
@@ -968,7 +974,7 @@ dhd_dump_sssr_reg_info_v3(dhd_pub_t *dhd)
 		sssr_reg_info->hwa_regs.wrapper_regs.resetctrl));
 	DHD_ERROR(("HWA regs value seq for reset \n"));
 	for (i = 0; i < SSSR_HWA_RESET_SEQ_STEPS; i++) {
-		DHD_ERROR(("hwa_resetseq_val[%d] 0x%x", i,
+		DHD_ERROR(("hwa_resetseq_val[%d] 0x%x\n", i,
 			sssr_reg_info->hwa_regs.hwa_resetseq_val[i]));
 	}
 }
@@ -1061,10 +1067,19 @@ dhd_dump_sssr_reg_info(dhd_pub_t *dhd)
 #endif /* DHD_PCIE_REG_ACCESS */
 }
 
+void dhdpcie_fill_sssr_reg_info(dhd_pub_t *dhd);
+
 int
 dhd_get_sssr_reg_info(dhd_pub_t *dhd)
 {
 	int ret;
+
+	if (dhd->force_sssr_init) {
+		dhdpcie_fill_sssr_reg_info(dhd);
+		dhd->force_sssr_init = FALSE;
+		goto done;
+	}
+
 	/* get sssr_reg_info from firmware */
 	ret = dhd_iovar(dhd, 0, "sssr_reg_info", NULL, 0,  (char *)dhd->sssr_reg_info,
 		sizeof(sssr_reg_info_cmn_t), FALSE);
@@ -1074,6 +1089,7 @@ dhd_get_sssr_reg_info(dhd_pub_t *dhd)
 		return BCME_ERROR;
 	}
 
+done:
 	dhd_dump_sssr_reg_info(dhd);
 	return BCME_OK;
 }

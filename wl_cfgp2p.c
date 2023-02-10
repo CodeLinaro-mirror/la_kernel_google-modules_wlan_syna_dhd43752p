@@ -745,6 +745,7 @@ wl_cfgp2p_init_discovery(struct bcm_cfg80211 *cfg)
 	if (unlikely(ret != 0)) {
 		CFGP2P_ERR(("unable to set WL_P2P_DISC_ST_SCAN\n"));
 		wl_cfgp2p_set_discovery(cfg, 0);
+		wl_dealloc_netinfo_by_wdev(cfg, cfg->p2p_wdev);
 		wl_to_p2p_bss_bssidx(cfg, P2PAPI_BSSCFG_DEVICE) = 0;
 		wl_to_p2p_bss_ndev(cfg, P2PAPI_BSSCFG_DEVICE) = NULL;
 		ret = 0;
@@ -2792,6 +2793,11 @@ wl_cfgp2p_stop_p2p_device(struct wiphy *wiphy, struct wireless_dev *wdev)
 	return;
 }
 
+#ifdef P2P_MCHAN_TUNING
+extern char str_mchanbw_min[];
+extern char str_mchanbw_def[];
+#endif /* P2P_MCHAN_TUNING */
+
 int
 wl_cfgp2p_del_p2p_disc_if(struct wireless_dev *wdev, struct bcm_cfg80211 *cfg)
 {
@@ -2835,6 +2841,11 @@ wl_cfgp2p_del_p2p_disc_if(struct wireless_dev *wdev, struct bcm_cfg80211 *cfg)
 	cfg->p2p_wdev = NULL;
 
 	CFGP2P_ERR(("P2P interface unregistered\n"));
+
+#ifdef P2P_MCHAN_TUNING
+	wl_cfg80211_increase_p2p_bw(bcmcfg_to_prmry_ndev(cfg),
+		str_mchanbw_def, strlen(str_mchanbw_def));
+#endif /* P2P_MCHAN_TUNING */
 
 	return 0;
 }

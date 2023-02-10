@@ -176,30 +176,32 @@ dhd_dbg_update_to_ring(dhd_pub_t *dhdp, void *ring, uint32 w_len)
 {
 	return dhd_dbg_push_to_ring(dhdp, ((dhd_dbg_ring_t *)ring)->id, NULL, (void*)&w_len);
 }
-
-extern void dhd_os_dbg_urgent_pullreq(void *os_priv, int ring_id);
 static uint32
 dhd_dbg_urgent_pull(dhd_pub_t *dhdp, dhd_dbg_ring_t *ring)
 {
 	uint32 pending_len = 0;
-	unsigned long flags = 0;
+	struct dhd_pktlog_ring *pktlog_ring;
 
-	DHD_PKT_LOG_LOCK(dhd_os_get_pktlog_lock(dhdp), flags);
-	{
-		if (ring->stat.written_bytes > ring->stat.read_bytes) {
-			pending_len = ring->stat.written_bytes - ring->stat.read_bytes;
-		} else {
-			pending_len = 0;
-		}
+	if (ring->id != PACKET_LOG_RING_ID) {
+		return pending_len;
 	}
-	if (pending_len >= (ring->threshold * 6u / 5u)) {
-		/* Flow control is required */
-		dhd_txflowcontrol(dhdp, ALL_INTERFACES, ON);
-		dhd_os_dbg_urgent_pullreq(dhdp->dbg->private, ring->id);
-		DHD_PKT_LOG_UNLOCK(dhd_os_get_pktlog_lock(dhdp), flags);
-		return 0;
+
+	if (ring->stat.written_bytes > ring->stat.read_bytes) {
+		pending_len = ring->stat.written_bytes - ring->stat.read_bytes;
+	} else {
+		pending_len = 0;
 	}
-	DHD_PKT_LOG_UNLOCK(dhd_os_get_pktlog_lock(dhdp), flags);
+
+	pktlog_ring = dhdp->pktlog->pktlog_ring;
+	if (pktlog_ring->pktcount >= DHD_PACKET_LOG_RING_SUSPEND_THRESHOLD) {
+		dhd_pktlog_suspend(dhdp);
+	}
+
+	if (pending_len > ring->threshold) {
+		DHD_INFO(("%s: pending_len(%d) is exceeded threshold(%d), pktcount(%d)\n",
+			__FUNCTION__, pending_len, ring->threshold, pktlog_ring->pktcount));
+	}
+
 	return pending_len;
 }
 #endif /* DHD_PKT_LOGGING_DBGRING */
@@ -276,17 +278,6 @@ dhd_dbg_push_to_ring(dhd_pub_t *dhdp, int ring_id, dhd_dbg_ring_entry_t *hdr, vo
 	if (pending_len == 0) {
 		pending_len = dhd_dbg_ring_get_pending_len(ring);
 	}
-#ifdef DHD_PKT_LOGGING_DBGRING
-	else {
-		if (ring_id == PACKET_LOG_RING_ID) {
-			/* Entered here only PACKET_LOG_RING_ID */
-			if (pending_len <= (ring->threshold * 3u / 5u)) {
-				/* Flow control is required */
-				dhd_txflowcontrol(dhdp, ALL_INTERFACES, OFF);
-			}
-		}
-	}
-#endif /* DHD_PKT_LOGGING_DBGRING */
 	dhd_dbg_ring_sched_pull(ring, pending_len, dhdp->dbg->pullreq,
 			dhdp->dbg->private, ring->id);
 
@@ -714,6 +705,11 @@ dhd_dbg_verboselog_handler(dhd_pub_t *dhdp, prcd_event_log_hdr_t *plog_hdr,
 		DHD_MSGTRACE_LOG(("EVENT_LOG_ROM[0x%08x]: %s",
 				log_ptr[plog_hdr->count - 1], fmtstr_loc_buf));
 
+		if (!strlen(fmtstr_loc_buf)) {
+			DHD_ERROR(("Invalid log pointer\n"));
+			return;
+		}
+
 		/* Add newline if missing */
 		if (fmtstr_loc_buf[strlen(fmtstr_loc_buf) - 1] != '\n')
 			DHD_MSGTRACE_LOG(("\n"));
@@ -1028,6 +1024,7 @@ dhd_dbg_msgtrace_log_parser(dhd_pub_t *dhdp, void *event_data,
 	uint32 event_log_max_sets;
 	uint min_expected_len = 0;
 	uint16 len_chk = 0;
+	uint32 datalen_tmp = datalen;
 
 	BCM_REFERENCE(ecntr_pushed);
 	BCM_REFERENCE(rtt_pushed);
@@ -1156,6 +1153,9 @@ dhd_dbg_msgtrace_log_parser(dhd_pub_t *dhdp, void *event_data,
 		if (!dhd_dbg_process_event_log_hdr(log_hdr, &prcd_log_hdr)) {
 			DHD_ERROR(("%s: Error while parsing event log header\n",
 				__FUNCTION__));
+			dhd_prhex("[event_data]", (char*)event_data, datalen_tmp,
+				DHD_ERROR_VAL);
+			break;
 		}
 
 		/* skip zero padding at end of frame */
@@ -1172,6 +1172,14 @@ dhd_dbg_msgtrace_log_parser(dhd_pub_t *dhdp, void *event_data,
 		if (prcd_log_hdr.count == 0) {
 			break;
 		}
+
+#ifdef DHD_WAKE_STATUS
+		if (dhdp->evtlog_cnt > 0) {
+			DHD_ERROR(("%s: [%d] prcd_log_hdr.tag = %d\n", __func__, dhdp->evtlog_cnt, prcd_log_hdr.tag));
+			dhdp->evtlog_cnt--;
+		}
+#endif
+
 		/* Both tag_stats and proxd are binary payloads so skip
 		 * argument count check for these.
 		 */
@@ -1201,7 +1209,7 @@ dhd_dbg_msgtrace_log_parser(dhd_pub_t *dhdp, void *event_data,
 			}
 			continue;
 		}
-		if (!(log_item = MALLOC(dhdp->osh, sizeof(*log_item)))) {
+		if (!(log_item = VMALLOC(dhdp->osh, sizeof(*log_item)))) {
 			DHD_ERROR(("%s allocating log list item failed\n",
 				__FUNCTION__));
 			break;
@@ -1292,7 +1300,7 @@ dhd_dbg_msgtrace_log_parser(dhd_pub_t *dhdp, void *event_data,
 				logset, block, (uint32 *)data);
 		}
 		dll_delete(cur);
-		MFREE(dhdp->osh, log_item, sizeof(*log_item));
+		VMFREE(dhdp->osh, log_item, sizeof(*log_item));
 
 	}
 	BCM_REFERENCE(log_hdr);
@@ -1305,7 +1313,7 @@ exit:
 		GCC_DIAGNOSTIC_POP();
 
 		dll_delete(cur);
-		MFREE(dhdp->osh, log_item, sizeof(*log_item));
+		VMFREE(dhdp->osh, log_item, sizeof(*log_item));
 	}
 
 	VMFREE(dhdp->osh, logbuf, ring_data_len);
@@ -1628,11 +1636,18 @@ __dhd_dbg_map_tx_status_to_pkt_fate(uint16 status)
 		case WLFC_CTL_PKTFLAG_EXPIRED:
 			pkt_fate = TX_PKT_FATE_FW_DROP_EXPTIME;
 			break;
-#ifndef OEM_ANDROID
+		case WLFC_CTL_PKTFLAG_DROPPED:
+			pkt_fate = TX_PKT_FATE_DRV_DROP_OTHER;
+			break;
 		case WLFC_CTL_PKTFLAG_MKTFREE:
 			pkt_fate = TX_PKT_FATE_FW_PKT_FREE;
 			break;
-#endif /* !OEM_ANDROID */
+		case WLFC_CTL_PKTFLAG_MAX_SUP_RETR:
+			pkt_fate = TX_PKT_FATE_FW_MAX_SUP_RETR;
+			break;
+		case WLFC_CTL_PKTFLAG_FORCED_EXPIRED:
+			pkt_fate = TX_PKT_FATE_FW_FORCED_EXPIRED;
+			break;
 		default:
 			pkt_fate = TX_PKT_FATE_FW_DROP_OTHER;
 			break;
@@ -1731,6 +1746,8 @@ __dhd_dbg_free_tx_pkts(dhd_pub_t *dhdp, dhd_dbg_tx_info_t *tx_pkts,
 	while ((count < pkt_count) && tx_pkts) {
 		if (tx_pkts->info.pkt) {
 			PKTFREE(dhdp->osh, tx_pkts->info.pkt, TRUE);
+			/* Set NULL pointer after freeing for preventing dangling pointer problem */
+			tx_pkts->info.pkt = NULL;
 		}
 		tx_pkts++;
 		count++;
@@ -1749,6 +1766,8 @@ __dhd_dbg_free_rx_pkts(dhd_pub_t *dhdp, dhd_dbg_rx_info_t *rx_pkts,
 	while ((count < pkt_count) && rx_pkts) {
 		if (rx_pkts->info.pkt) {
 			PKTFREE(dhdp->osh, rx_pkts->info.pkt, TRUE);
+			/* Set NULL pointer after freeing for preventing dangling pointer problem */
+			rx_pkts->info.pkt = NULL;
 		}
 		rx_pkts++;
 		count++;
@@ -2247,18 +2266,33 @@ dhd_dbg_stop_pkt_monitor(dhd_pub_t *dhdp)
 		} \
 	} while (0);
 
+static wifi_tx_packet_fate
+__dhd_dbg_convert_fate(wifi_tx_packet_fate fate)
+{
+	wifi_tx_packet_fate new_fate = fate;
+
+	 /* To prevent SIG-ABORT, packet_fate > TX_PKT_FATE_DRV_DROP_OTHER */
+	if (fate > TX_PKT_FATE_DRV_DROP_OTHER) {
+		new_fate = TX_PKT_FATE_FW_DROP_OTHER;
+	}
+
+	return new_fate;
+}
+
 int
 dhd_dbg_monitor_get_tx_pkts(dhd_pub_t *dhdp, void __user *user_buf,
 		uint16 req_count, uint16 *resp_count)
 {
 	dhd_dbg_tx_report_t *tx_report;
-	dhd_dbg_tx_info_t *tx_pkt;
+	dhd_dbg_tx_info_t *tx_pkt, *ori_tx_pkt;
 	wifi_tx_report_t *ptr;
 	compat_wifi_tx_report_t *cptr;
 	dhd_dbg_pkt_mon_state_t tx_pkt_state;
 	dhd_dbg_pkt_mon_state_t tx_status_state;
 	uint16 pkt_count, count;
 	unsigned long flags;
+	dhd_dbg_tx_info_t *tmp_tx_pkt;
+	uint32 alloc_len, i, ret;
 
 	BCM_REFERENCE(ptr);
 	BCM_REFERENCE(cptr);
@@ -2283,8 +2317,36 @@ dhd_dbg_monitor_get_tx_pkts(dhd_pub_t *dhdp, void __user *user_buf,
 
 	count = 0;
 	tx_report = dhdp->dbg->pkt_mon.tx_report;
-	tx_pkt = tx_report->tx_pkts;
+	ori_tx_pkt = tx_report->tx_pkts;
 	pkt_count = MIN(req_count, tx_report->status_pos);
+
+	alloc_len = (sizeof(*tmp_tx_pkt) * pkt_count);
+	tmp_tx_pkt = (dhd_dbg_tx_info_t *)MALLOCZ(dhdp->osh, alloc_len);
+
+	if (unlikely(!tmp_tx_pkt)) {
+		DHD_PKT_MON_UNLOCK(dhdp->dbg->pkt_mon_lock, flags);
+		DHD_ERROR(("%s: fail to alloc tmp_tx_pkt\n", __func__));
+		return -ENOMEM;
+	}
+
+	if ((ret = memcpy_s(tmp_tx_pkt, alloc_len, ori_tx_pkt, alloc_len))) {
+		DHD_PKT_MON_UNLOCK(dhdp->dbg->pkt_mon_lock, flags);
+		DHD_ERROR(("%s: fail to copy tmp_tx_pkt, ret=%d\n", __func__, ret));
+		return -EINVAL;
+	}
+
+	for (i = 0; i < pkt_count; i++) {
+		tmp_tx_pkt[i].info.pkt = skb_copy((struct sk_buff*) ori_tx_pkt[i].info.pkt,
+				GFP_ATOMIC);
+		if(!tmp_tx_pkt[i].info.pkt) {
+			DHD_PKT_MON_UNLOCK(dhdp->dbg->pkt_mon_lock, flags);
+			DHD_ERROR(("%s: fail to copy skb\n", __func__));
+			return -ENOMEM;
+		}
+	}
+
+	tx_pkt = tmp_tx_pkt;
+	DHD_PKT_MON_UNLOCK(dhdp->dbg->pkt_mon_lock, flags);
 
 #ifdef CONFIG_COMPAT
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(4, 6, 0))
@@ -2298,7 +2360,12 @@ dhd_dbg_monitor_get_tx_pkts(dhd_pub_t *dhdp, void __user *user_buf,
 			compat_wifi_tx_report_t *comp_ptr = compat_ptr((uintptr_t) cptr);
 			compat_dhd_dbg_pkt_info_t compat_tx_pkt;
 			__dhd_dbg_dump_tx_pkt_info(dhdp, tx_pkt, count);
-			__COPY_TO_USER(&comp_ptr->fate, &tx_pkt->fate, sizeof(tx_pkt->fate));
+                        /* fate convert asscording to wifi_logger.h */
+			{
+				wifi_tx_packet_fate new_fate = tx_pkt->fate;
+				new_fate = __dhd_dbg_convert_fate(new_fate);
+				__COPY_TO_USER(&comp_ptr->fate, &new_fate, sizeof(new_fate));
+			}
 
 			compat_tx_pkt.payload_type = tx_pkt->info.payload_type;
 			compat_tx_pkt.pkt_len = tx_pkt->info.pkt_len;
@@ -2321,7 +2388,12 @@ dhd_dbg_monitor_get_tx_pkts(dhd_pub_t *dhdp, void __user *user_buf,
 		ptr = (wifi_tx_report_t *)user_buf;
 		while ((count < pkt_count) && tx_pkt && ptr) {
 			__dhd_dbg_dump_tx_pkt_info(dhdp, tx_pkt, count);
-			__COPY_TO_USER(&ptr->fate, &tx_pkt->fate, sizeof(tx_pkt->fate));
+                        /* fate convert asscording to wifi_logger.h */
+			{
+				wifi_tx_packet_fate new_fate = tx_pkt->fate;
+				new_fate = __dhd_dbg_convert_fate(new_fate);
+				__COPY_TO_USER(&ptr->fate, &new_fate, sizeof(new_fate));
+			}
 			__COPY_TO_USER(&ptr->frame_inf.payload_type,
 				&tx_pkt->info.payload_type,
 				OFFSETOF(dhd_dbg_pkt_info_t, pkt_hash));
@@ -2335,7 +2407,11 @@ dhd_dbg_monitor_get_tx_pkts(dhd_pub_t *dhdp, void __user *user_buf,
 	}
 	*resp_count = pkt_count;
 
-	DHD_PKT_MON_UNLOCK(dhdp->dbg->pkt_mon_lock, flags);
+	for (i = 0; i < pkt_count; i++) {
+		PKTFREE(dhdp->osh, tmp_tx_pkt[i].info.pkt, TRUE);
+	}
+	MFREE(dhdp->osh, tmp_tx_pkt, alloc_len);
+
 	if (!pkt_count) {
 		DHD_ERROR(("%s(): no tx_status in tx completion messages, "
 			"make sure that 'd11status' is enabled in firmware, "
@@ -2350,12 +2426,14 @@ dhd_dbg_monitor_get_rx_pkts(dhd_pub_t *dhdp, void __user *user_buf,
 		uint16 req_count, uint16 *resp_count)
 {
 	dhd_dbg_rx_report_t *rx_report;
-	dhd_dbg_rx_info_t *rx_pkt;
+	dhd_dbg_rx_info_t *rx_pkt, *ori_rx_pkt;
 	wifi_rx_report_t *ptr;
 	compat_wifi_rx_report_t *cptr;
 	dhd_dbg_pkt_mon_state_t rx_pkt_state;
 	uint16 pkt_count, count;
 	unsigned long flags;
+	dhd_dbg_rx_info_t *tmp_rx_pkt;
+	uint32 alloc_len, i, ret;
 
 	BCM_REFERENCE(ptr);
 	BCM_REFERENCE(cptr);
@@ -2377,8 +2455,36 @@ dhd_dbg_monitor_get_rx_pkts(dhd_pub_t *dhdp, void __user *user_buf,
 
 	count = 0;
 	rx_report = dhdp->dbg->pkt_mon.rx_report;
-	rx_pkt = rx_report->rx_pkts;
+	ori_rx_pkt = rx_report->rx_pkts;
 	pkt_count = MIN(req_count, rx_report->pkt_pos);
+
+	alloc_len = (sizeof(*tmp_rx_pkt) * pkt_count);
+	tmp_rx_pkt = (dhd_dbg_rx_info_t *)MALLOCZ(dhdp->osh, alloc_len);
+
+	if (unlikely(!tmp_rx_pkt)) {
+		DHD_PKT_MON_UNLOCK(dhdp->dbg->pkt_mon_lock, flags);
+		DHD_ERROR(("%s: fail to alloc tmp_rx_pkt\n", __func__));
+		return -ENOMEM;
+	}
+
+	if ((ret = memcpy_s(tmp_rx_pkt, alloc_len, ori_rx_pkt, alloc_len))) {
+		DHD_PKT_MON_UNLOCK(dhdp->dbg->pkt_mon_lock, flags);
+		DHD_ERROR(("%s: fail to copy tmp_rx_pkt ret=%d\n", __func__, ret));
+		return -EINVAL;
+	}
+
+	for (i = 0; i < pkt_count; i++) {
+		tmp_rx_pkt[i].info.pkt = skb_copy((struct sk_buff*) ori_rx_pkt[i].info.pkt,
+				GFP_ATOMIC);
+		if(!tmp_rx_pkt[i].info.pkt) {
+			DHD_PKT_MON_UNLOCK(dhdp->dbg->pkt_mon_lock, flags);
+			DHD_ERROR(("%s: fail to copy skb\n", __func__));
+			return -ENOMEM;
+		}
+	}
+
+	rx_pkt = tmp_rx_pkt;
+	DHD_PKT_MON_UNLOCK(dhdp->dbg->pkt_mon_lock, flags);
 
 #ifdef CONFIG_COMPAT
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(4, 6, 0))
@@ -2430,7 +2536,11 @@ dhd_dbg_monitor_get_rx_pkts(dhd_pub_t *dhdp, void __user *user_buf,
 	}
 
 	*resp_count = pkt_count;
-	DHD_PKT_MON_UNLOCK(dhdp->dbg->pkt_mon_lock, flags);
+
+	for (i = 0; i < pkt_count; i++) {
+		PKTFREE(dhdp->osh, tmp_rx_pkt[i].info.pkt, TRUE);
+	}
+	MFREE(dhdp->osh, tmp_rx_pkt, alloc_len);
 
 	return BCME_OK;
 }

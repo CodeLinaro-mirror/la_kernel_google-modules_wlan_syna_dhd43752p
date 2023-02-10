@@ -2138,6 +2138,30 @@ check_for_valid_5gchan(struct net_device *ndev, uint8 chan)
 		ret = BCME_BADCHAN;
 		goto exit;
 	}
+
+	if (bitmap & WL_CHAN_RADAR) {
+		WL_ERR(("Radar channel, NAN can not operate\n"));
+		ret = BCME_BADCHAN;
+		goto exit;
+	}
+
+	if (bitmap & WL_CHAN_PASSIVE) {
+		WL_ERR(("Passive channel, NAN can not operate\n"));
+		ret = BCME_BADCHAN;
+		goto exit;
+	}
+
+	if (bitmap & WL_CHAN_RESTRICTED) {
+		WL_ERR(("Use restricted channel, NAN can not operate\n"));
+		ret = BCME_BADCHAN;
+		goto exit;
+	}
+
+	if (bitmap & WL_CHAN_CLM_RESTRICTED) {
+		WL_ERR(("CLM restricted channel, NAN can not operate\n"));
+		ret = BCME_BADCHAN;
+		goto exit;
+	}
 exit:
 	NAN_DBG_EXIT();
 	return ret;
@@ -5092,7 +5116,7 @@ static void *wl_nan_bloom_alloc(void *ctx, uint size)
 	uint8 *buf;
 	BCM_REFERENCE(ctx);
 
-	buf = kmalloc(size, GFP_KERNEL);
+	buf = kvmalloc(size, GFP_KERNEL);
 	if (!buf) {
 		WL_ERR(("%s: memory allocation failed\n", __func__));
 		buf = NULL;
@@ -5105,7 +5129,7 @@ static void wl_nan_bloom_free(void *ctx, void *buf, uint size)
 	BCM_REFERENCE(ctx);
 	BCM_REFERENCE(size);
 	if (buf) {
-		kfree(buf);
+		kvfree(buf);
 	}
 }
 

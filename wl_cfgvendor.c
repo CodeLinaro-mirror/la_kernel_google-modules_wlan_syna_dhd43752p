@@ -3099,6 +3099,7 @@ wl_cfgvendor_set_sae_password(struct wiphy *wiphy,
 		WL_INFORM_MEM(("sae passphrase set successfully\n"));
 	}
 done:
+	bzero(&pmk, sizeof(pmk));
 	return err;
 }
 #endif /* WL_SAE || WL_CLIENT_SAE */
@@ -9164,6 +9165,33 @@ exit:
 }
 #endif /* APF */
 
+static int wl_cfgvendor_configure_indoor_state(struct wiphy *wiphy,
+	struct wireless_dev *wdev, const void  *data, int len)
+{
+	struct bcm_cfg80211 *cfg = wiphy_priv(wiphy);
+	const struct nlattr *iter;
+	int ret = BCME_OK, rem, type;
+	u8 enable = 0;
+	nla_for_each_attr(iter, data, len, rem) {
+		type = nla_type(iter);
+		switch (type) {
+			case ANDR_WIFI_ATTRIBUTE_INDOOR_STATE:
+				enable = nla_get_u8(iter);
+				break;
+			default:
+				WL_ERR(("Unknown type: %d\n", type));
+				ret = BCME_BADARG;
+				goto exit;
+		}
+	}
+	ret = dhd_dev_indoor_cfg(bcmcfg_to_prmry_ndev(cfg), enable);
+	if (ret < 0) {
+		WL_ERR(("dhd_dev_ndo_cfg() failed: %d\n", ret));
+	}
+exit:
+	return ret;
+}
+
 #ifdef NDO_CONFIG_SUPPORT
 static int wl_cfgvendor_configure_nd_offload(struct wiphy *wiphy,
 	struct wireless_dev *wdev, const void  *data, int len)
@@ -9201,7 +9229,7 @@ static int wl_cfgvendor_set_pmk(struct wiphy *wiphy,
 	struct wireless_dev *wdev, const void *data, int len)
 {
 	int ret = 0;
-	wsec_pmk_t pmk;
+	wsec_pmk_t pmk = {0};
 	const struct nlattr *iter;
 	int rem, type;
 	struct net_device *ndev = wdev_to_ndev(wdev);
@@ -9244,6 +9272,7 @@ static int wl_cfgvendor_set_pmk(struct wiphy *wiphy,
 	ret = wldev_ioctl_set(ndev, WLC_SET_WSEC_PMK, &pmk, sizeof(pmk));
 	WL_INFORM_MEM(("IOVAR set_pmk ret:%d", ret));
 exit:
+	bzero(&pmk, sizeof(pmk));
 	return ret;
 }
 #endif /* !BCMSUP_4WAY_HANDSHAKE || LINUX_VERSION_CODE < KERNEL_VERSION(4, 13, 0) */
@@ -9512,7 +9541,8 @@ static int wl_cfgvendor_acs_parse_result(acs_selected_channels_t *pResult,
 	return 0;
 }
 
-static int wl_cfgvendor_acs_parse_parameter_save(int *pLen, uint32 *pList, chanspec_t chspec)
+static int wl_cfgvendor_acs_parse_parameter_save(int *pLen, uint32 *pList, chanspec_t chspec,
+		wl_uint32_list_t *support_chspec_list)
 {
 	int ret = 0;
 	int qty = 0;
@@ -9530,6 +9560,18 @@ static int wl_cfgvendor_acs_parse_parameter_save(int *pLen, uint32 *pList, chans
 		if (!wf_chspec_valid(chspec)) {
 			WL_TRACE(("%s: chanspec=0x%X invalid\n", __FUNCTION__, chspec));
 			ret = BCME_BADARG;
+			break;
+		}
+
+		/* verify by the FW supported chanspecs */
+		for (i = 0; i < dtoh32(support_chspec_list->count); i++) {
+			if (dtoh32(support_chspec_list->element[i]) == chspec) {
+				break;
+			}
+		}
+		if (i == dtoh32(support_chspec_list->count)) {
+			WL_ERR(("%s: found invalid chanspec %x\n",
+				__FUNCTION__, chspec));
 			break;
 		}
 
@@ -9553,7 +9595,7 @@ static int wl_cfgvendor_acs_parse_parameter_save(int *pLen, uint32 *pList, chans
 }
 
 static int wl_cfgvendor_acs_parse_parameter(int *pLen, uint32 *pList, unsigned int channel,
-		drv_acs_params_t *pParameter)
+		drv_acs_params_t *pParameter, wl_uint32_list_t *support_chspec_list)
 {
 	unsigned int chspec_ctl_ch = 0x0;
 	unsigned int chspec_band, chspec_bw, chspec_sb;
@@ -9591,7 +9633,7 @@ static int wl_cfgvendor_acs_parse_parameter(int *pLen, uint32 *pList, unsigned i
 			chanspec = (chanspec_t)(chspec_ctl_ch | chspec_band |
 					chspec_bw | chspec_sb);
 			WL_TRACE(("%s: checking HT20  [%d] = 0x%X\n", __FUNCTION__, qty, chanspec));
-			wl_cfgvendor_acs_parse_parameter_save(&qty, pList, chanspec);
+			wl_cfgvendor_acs_parse_parameter_save(&qty, pList, chanspec, support_chspec_list);
 		}
 
 		/* HT40 */
@@ -9606,14 +9648,14 @@ static int wl_cfgvendor_acs_parse_parameter(int *pLen, uint32 *pList, unsigned i
 						chspec_bw | chspec_sb);
 				WL_TRACE(("%s: checking HT40 U  [%d] = 0x%X\n",
 						__FUNCTION__, qty, chanspec));
-				wl_cfgvendor_acs_parse_parameter_save(&qty, pList, chanspec);
+				wl_cfgvendor_acs_parse_parameter_save(&qty, pList, chanspec, support_chspec_list);
 				/* R-sideband */
 				chspec_sb = WL_CHANSPEC_CTL_SB_UPPER;
 				chanspec = (chanspec_t)(chspec_ctl_ch | chspec_band |
 						chspec_bw | chspec_sb);
 				WL_TRACE(("%s: checking HT40 L  [%d] = 0x%X\n",
 						__FUNCTION__, qty, chanspec));
-				wl_cfgvendor_acs_parse_parameter_save(&qty, pList, chanspec);
+				wl_cfgvendor_acs_parse_parameter_save(&qty, pList, chanspec, support_chspec_list);
 			}
 		}
 
@@ -9628,25 +9670,25 @@ static int wl_cfgvendor_acs_parse_parameter(int *pLen, uint32 *pList, unsigned i
 				chanspec = (chanspec_t)(chspec_ctl_ch | chspec_band |
 						chspec_bw | chspec_sb);
 				WL_TRACE(("checking HT80 LL  [%d] = 0x%X\n", qty, chanspec));
-				wl_cfgvendor_acs_parse_parameter_save(&qty, pList, chanspec);
+				wl_cfgvendor_acs_parse_parameter_save(&qty, pList, chanspec, support_chspec_list);
 				/* L-U-sideband */
 				chspec_sb = WL_CHANSPEC_CTL_SB_LU;
 				chanspec = (chanspec_t)(chspec_ctl_ch | chspec_band |
 						chspec_bw | chspec_sb);
 				WL_TRACE(("checking HT80 LU  [%d] = 0x%X\n", qty, chanspec));
-				wl_cfgvendor_acs_parse_parameter_save(&qty, pList, chanspec);
+				wl_cfgvendor_acs_parse_parameter_save(&qty, pList, chanspec, support_chspec_list);
 				/* U-L-sideband */
 				chspec_sb = WL_CHANSPEC_CTL_SB_UL;
 				chanspec = (chanspec_t)(chspec_ctl_ch | chspec_band |
 						chspec_bw | chspec_sb);
 				WL_TRACE(("checking HT80 UL  [%d] = 0x%X\n", qty, chanspec));
-				wl_cfgvendor_acs_parse_parameter_save(&qty, pList, chanspec);
+				wl_cfgvendor_acs_parse_parameter_save(&qty, pList, chanspec, support_chspec_list);
 				/* U-U-sideband */
 				chspec_sb = WL_CHANSPEC_CTL_SB_UU;
 				chanspec = (chanspec_t)(chspec_ctl_ch | chspec_band |
 						chspec_bw | chspec_sb);
 				WL_TRACE(("checking HT80 UU  [%d] = 0x%X\n", qty, chanspec));
-				wl_cfgvendor_acs_parse_parameter_save(&qty, pList, chanspec);
+				wl_cfgvendor_acs_parse_parameter_save(&qty, pList, chanspec, support_chspec_list);
 			}
 		}
 
@@ -9659,49 +9701,49 @@ static int wl_cfgvendor_acs_parse_parameter(int *pLen, uint32 *pList, unsigned i
 				chanspec = (chanspec_t)(chspec_ctl_ch | chspec_band |
 						chspec_bw | chspec_sb);
 				WL_TRACE(("checking HT160 LLL  [%d] = 0x%X\n", qty, chanspec));
-				wl_cfgvendor_acs_parse_parameter_save(&qty, pList, chanspec);
+				wl_cfgvendor_acs_parse_parameter_save(&qty, pList, chanspec, support_chspec_list);
 				/* L-L-U-sideband */
 				chspec_sb = WL_CHANSPEC_CTL_SB_LLU;
 				chanspec = (chanspec_t)(chspec_ctl_ch | chspec_band |
 						chspec_bw | chspec_sb);
 				WL_TRACE(("checking HT160 LLU  [%d] = 0x%X\n", qty, chanspec));
-				wl_cfgvendor_acs_parse_parameter_save(&qty, pList, chanspec);
+				wl_cfgvendor_acs_parse_parameter_save(&qty, pList, chanspec, support_chspec_list);
 				/* L-U-L-sideband */
 				chspec_sb = WL_CHANSPEC_CTL_SB_LUL;
 				chanspec = (chanspec_t)(chspec_ctl_ch | chspec_band |
 						chspec_bw | chspec_sb);
 				WL_TRACE(("checking HT160 LUL  [%d] = 0x%X\n", qty, chanspec));
-				wl_cfgvendor_acs_parse_parameter_save(&qty, pList, chanspec);
+				wl_cfgvendor_acs_parse_parameter_save(&qty, pList, chanspec, support_chspec_list);
 				/* L-U-U-sideband */
 				chspec_sb = WL_CHANSPEC_CTL_SB_LUU;
 				chanspec = (chanspec_t)(chspec_ctl_ch | chspec_band |
 						chspec_bw | chspec_sb);
 				WL_TRACE(("checking HT160 LUU  [%d] = 0x%X\n", qty, chanspec));
-				wl_cfgvendor_acs_parse_parameter_save(&qty, pList, chanspec);
+				wl_cfgvendor_acs_parse_parameter_save(&qty, pList, chanspec, support_chspec_list);
 				/* U-L-L-sideband */
 				chspec_sb = WL_CHANSPEC_CTL_SB_ULL;
 				chanspec = (chanspec_t)(chspec_ctl_ch | chspec_band |
 						chspec_bw | chspec_sb);
 				WL_TRACE(("checking HT160 ULL  [%d] = 0x%X\n", qty, chanspec));
-				wl_cfgvendor_acs_parse_parameter_save(&qty, pList, chanspec);
+				wl_cfgvendor_acs_parse_parameter_save(&qty, pList, chanspec, support_chspec_list);
 				/* U-L-U-sideband */
 				chspec_sb = WL_CHANSPEC_CTL_SB_ULU;
 				chanspec = (chanspec_t)(chspec_ctl_ch | chspec_band |
 						chspec_bw | chspec_sb);
 				WL_TRACE(("checking HT160 ULU  [%d] = 0x%X\n", qty, chanspec));
-				wl_cfgvendor_acs_parse_parameter_save(&qty, pList, chanspec);
+				wl_cfgvendor_acs_parse_parameter_save(&qty, pList, chanspec, support_chspec_list);
 				/* U-U-L-sideband */
 				chspec_sb = WL_CHANSPEC_CTL_SB_UUL;
 				chanspec = (chanspec_t)(chspec_ctl_ch | chspec_band |
 						chspec_bw | chspec_sb);
 				WL_TRACE(("checking HT160 UUL  [%d] = 0x%X\n", qty, chanspec));
-				wl_cfgvendor_acs_parse_parameter_save(&qty, pList, chanspec);
+				wl_cfgvendor_acs_parse_parameter_save(&qty, pList, chanspec, support_chspec_list);
 				/* U-U-U-sideband */
 				chspec_sb = WL_CHANSPEC_CTL_SB_UUU;
 				chanspec = (chanspec_t)(chspec_ctl_ch | chspec_band |
 						chspec_bw | chspec_sb);
 				WL_TRACE(("checking HT160 UUU  [%d] = 0x%X\n", qty, chanspec));
-				wl_cfgvendor_acs_parse_parameter_save(&qty, pList, chanspec);
+				wl_cfgvendor_acs_parse_parameter_save(&qty, pList, chanspec, support_chspec_list);
 			}
 		}
 
@@ -10010,6 +10052,7 @@ wl_cfgvendor_acs(struct wiphy *wiphy,
 	drv_acs_params_t *parameter = NULL;
 	const struct nlattr *pChanList = NULL, *pFreqList = NULL;
 	uint32 chan_list_len = 0, freq_list_len = 0;
+	wl_uint32_list_t *fw_chspec_list = NULL;
 
 	/* converted list */
 	wl_uint32_list_t *pReq = NULL, *pReq_Ext = NULL;
@@ -10089,6 +10132,20 @@ wl_cfgvendor_acs(struct wiphy *wiphy,
 			break;
 		}
 
+		fw_chspec_list = (wl_uint32_list_t *)MALLOCZ(cfg->osh, CHANSPEC_BUF_SIZE);
+		if (!fw_chspec_list) {
+			WL_ERR(("%s: *Error, no memory for %d bytes chanspecs\n",
+				__FUNCTION__, CHANSPEC_BUF_SIZE));
+			ret = BCME_NOMEM;
+			break;
+		}
+		ret = wldev_iovar_getbuf(net, "chanspecs", NULL, 0,
+			(char *)fw_chspec_list, CHANSPEC_BUF_SIZE, NULL);
+		if (ret != BCME_OK) {
+			WL_ERR(("get chanspecs failed with %d\n", ret));
+			break;
+		}
+
 		/* count memory requirement */
 		qty = chan_list_len + freq_list_len;
 		total = sizeof(uint32) * qty *
@@ -10126,7 +10183,7 @@ wl_cfgvendor_acs(struct wiphy *wiphy,
 		pElem_chan = (unsigned char *)nla_data(pChanList);
 		for (i = 0; i < chan_list_len; i++) {
 			channel = pElem_chan[i];
-			wl_cfgvendor_acs_parse_parameter(&req_ext_len, pList, channel, parameter);
+			wl_cfgvendor_acs_parse_parameter(&req_ext_len, pList, channel, parameter, fw_chspec_list);
 		}
 		WL_TRACE(("%s: list_len=%d after ch_list\n", __FUNCTION__, req_len));
 
@@ -10136,7 +10193,7 @@ wl_cfgvendor_acs(struct wiphy *wiphy,
 			channel = wl_cfgvendor_acs_freq_to_channel(pElem_freq[i]);
 			WL_TRACE(("%s: list[%d]=%d => ctl_ch=%d\n", __FUNCTION__, i,
 					pElem_freq[i], channel));
-			wl_cfgvendor_acs_parse_parameter(&req_ext_len, pList, channel, parameter);
+			wl_cfgvendor_acs_parse_parameter(&req_ext_len, pList, channel, parameter, fw_chspec_list);
 		}
 		WL_TRACE(("%s: list_len=%d after freq_list\n", __FUNCTION__, req_len));
 
@@ -10168,6 +10225,12 @@ wl_cfgvendor_acs(struct wiphy *wiphy,
 			MFREE(cfg->osh, pReq, total);
 		}
 	} while (0);
+	if (fw_chspec_list) {
+		WL_TRACE(("%s: free the chanspec list =0x%p with total=%d\n",
+		          __FUNCTION__, fw_chspec_list, CHANSPEC_BUF_SIZE));
+		MFREE(cfg->osh, fw_chspec_list, CHANSPEC_BUF_SIZE);
+	}
+
 	return ret;
 }
 
@@ -10412,6 +10475,8 @@ wl_cfgvendor_tx_power_scenario(struct wiphy *wiphy,
 exit:
 	return err;
 }
+#endif /* WL_SAR_TX_POWER */
+
 #ifdef WL_CUSTOM_MAPPING_OF_DSCP
 #define UNUSED_PRIO	0xffu
 enum andr_user_ac {
@@ -10575,7 +10640,6 @@ wl_cfgvendor_custom_mapping_of_dscp_reset(struct wiphy *wiphy,
 	return wl_set_dscp_default_priority(cfg->up_table);
 }
 #endif /* WL_CUSTOM_MAPPING_OF_DSCP */
-#endif /* WL_SAR_TX_POWER */
 
 #ifdef SUPPORT_OTA_UPDATE
 static void
@@ -11661,6 +11725,7 @@ const struct nla_policy andr_wifi_attr_policy[ANDR_WIFI_ATTRIBUTE_MAX] = {
 	[ANDR_WIFI_ATTRIBUTE_THERMAL_COMPLETION_WINDOW] = { .type = NLA_U32 },
 	[ANDR_WIFI_ATTRIBUTE_VOIP_MODE] = { .type = NLA_U32, .len = sizeof(uint32) },
 	[ANDR_WIFI_ATTRIBUTE_DTIM_MULTIPLIER] = { .type = NLA_U32, .len = sizeof(uint32) },
+	[ANDR_WIFI_ATTRIBUTE_INDOOR_STATE] = { .type = NLA_U8 },
 };
 
 const struct nla_policy dump_buf_policy[DUMP_BUF_ATTR_MAX] = {
@@ -13040,6 +13105,18 @@ static struct wiphy_vendor_command wl_vendor_cmds [] = {
 		},
 		.flags = WIPHY_VENDOR_CMD_NEED_WDEV | WIPHY_VENDOR_CMD_NEED_NETDEV,
 		.doit = wl_cfgvendor_set_dtim_config,
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 3, 0))
+		.policy = andr_wifi_attr_policy,
+		.maxattr = ANDR_WIFI_ATTRIBUTE_MAX
+#endif /* LINUX_VERSION >= 5.3 */
+	},
+	{
+		{
+			.vendor_id = OUI_GOOGLE,
+			.subcmd = WIFI_SUBCMD_CONFIG_INDOOR_STATE
+		},
+		.flags = WIPHY_VENDOR_CMD_NEED_WDEV | WIPHY_VENDOR_CMD_NEED_NETDEV,
+		.doit = wl_cfgvendor_configure_indoor_state,
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 3, 0))
 		.policy = andr_wifi_attr_policy,
 		.maxattr = ANDR_WIFI_ATTRIBUTE_MAX

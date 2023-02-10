@@ -270,6 +270,8 @@ static void dhd_blk_tsfl_handler(struct work_struct * work);
 #include <bcmproto.h>
 #endif /* defined(DHD_TX_PROFILE) */
 
+#include <dhd_plat.h>
+
 #ifdef WL_MON_OWN_PKT
 extern int dhd_get_monitor_data(dhd_pub_t *dhdp,void *pktbuf,struct sk_buff *skb,void *pktdata,uint pktlen);
 #else
@@ -3927,55 +3929,76 @@ dhd_handle_pktdata(dhd_pub_t *dhdp, int ifidx, void *pkt, uint8 *pktdata, uint32
 		pkt_type = PKT_TYPE_EAP;
 	}
 #ifdef DHD_PKT_LOGGING_DBGRING
-	/* Allow logging for all packets without pktlog filter */
-	if (ring->log_level == RING_LOG_LEVEL_EXCESSIVE) {
-		verbose_logging = TRUE;
-		pkt_log = TRUE;
-	/* Not allow logging for any packets */
-	} else if (ring->log_level == RING_LOG_LEVEL_NONE) {
-		verbose_logging = FALSE;
-		pkt_log = FALSE;
-	}
+	do {
+		if (!OSL_ATOMIC_READ(dhdp->osh, &dhdp->pktlog->enable)) {
+			struct dhd_pktlog_ring *pktlog_ring;
+
+			pktlog_ring = dhdp->pktlog->pktlog_ring;
+			if (pktlog_ring->pktcount <= DHD_PACKET_LOG_RING_RESUME_THRESHOLD) {
+				dhd_pktlog_resume(dhdp);
+			} else {
+				/* If pktlog disabled(suspended), only allowed TXS update */
+				if (tx && pktfate) {
+					DHD_PKTLOG_TXS(dhdp, pkt, pktdata, pktid, *pktfate);
+					pkthash = __dhd_dbg_pkt_hash((uintptr_t)pkt, pktid);
+				}
+				dhd_os_dbg_urgent_pullreq(dhdp->dbg->private,
+					PACKET_LOG_RING_ID);
+				break;
+			}
+		}
+		/* Allow logging for all packets without pktlog filter */
+		if (ring->log_level == RING_LOG_LEVEL_EXCESSIVE) {
+			verbose_logging = TRUE;
+			pkt_log = TRUE;
+		/* Not allow logging for any packets */
+		} else if (ring->log_level == RING_LOG_LEVEL_NONE) {
+			verbose_logging = FALSE;
+			pkt_log = FALSE;
+		}
 #endif /* DHD_PKT_LOGGING_DBGRING */
 #ifdef DHD_SBN
-	/* Set UDR based on packet type */
-	if (dhd_udr && (pkt_type == PKT_TYPE_DHCP ||
-		pkt_type == PKT_TYPE_DNS ||
-		pkt_type == PKT_TYPE_ARP)) {
-		*dhd_udr = TRUE;
-	}
+		/* Set UDR based on packet type */
+		if (dhd_udr && (pkt_type == PKT_TYPE_DHCP ||
+			pkt_type == PKT_TYPE_DNS ||
+			pkt_type == PKT_TYPE_ARP)) {
+			*dhd_udr = TRUE;
+		}
 #endif /* DHD_SBN */
 
 #ifdef DHD_PKT_LOGGING
 #ifdef DHD_SKIP_PKTLOGGING_FOR_DATA_PKTS
-	if (pkt_type != PKT_TYPE_DATA)
+		if (pkt_type != PKT_TYPE_DATA)
 #else
 #ifdef DHD_PKT_LOGGING_DBGRING
-	if ((verbose_logging == TRUE) || (pkt_type != PKT_TYPE_DATA))
+		if ((verbose_logging == TRUE) || (pkt_type != PKT_TYPE_DATA))
 #endif /* DHD_PKT_LOGGING_DBGRING */
 #endif /* DHD_PKT_LOGGING */
-	{
-		if (pkt_log) {
-			if (tx) {
-				if (pktfate) {
-					/* Tx status */
-					DHD_PKTLOG_TXS(dhdp, pkt, pktdata, pktid, *pktfate);
+		{
+			if (pkt_log) {
+				if (tx) {
+					if (pktfate) {
+						/* Tx status */
+						DHD_PKTLOG_TXS(dhdp, pkt, pktdata, pktid, *pktfate);
+					} else {
+						/* Tx packet */
+						DHD_PKTLOG_TX(dhdp, pkt, pktdata, pktid);
+					}
+					pkthash = __dhd_dbg_pkt_hash((uintptr_t)pkt, pktid);
 				} else {
-					/* Tx packet */
-					DHD_PKTLOG_TX(dhdp, pkt, pktdata, pktid);
-				}
-				pkthash = __dhd_dbg_pkt_hash((uintptr_t)pkt, pktid);
-			} else {
-				struct sk_buff *skb = (struct sk_buff *)pkt;
-				if (pkt_wake) {
-					DHD_PKTLOG_WAKERX(dhdp, skb, pktdata);
-				} else {
-					DHD_PKTLOG_RX(dhdp, skb, pktdata);
+					struct sk_buff *skb = (struct sk_buff *)pkt;
+					if (pkt_wake) {
+						DHD_PKTLOG_WAKERX(dhdp, skb, pktdata);
+					} else {
+						DHD_PKTLOG_RX(dhdp, skb, pktdata);
+					}
 				}
 			}
 		}
-	}
 #endif /* DHD_PKT_LOGGING */
+#ifdef DHD_PKT_LOGGING_DBGRING
+	} while (FALSE);
+#endif /* DHD_PKT_LOGGING_DBGRING */
 
 	/* Dump packet data */
 	switch (pkt_type) {
@@ -4128,7 +4151,6 @@ BCMFASTPATH(__dhd_sendpkt)(dhd_pub_t *dhdp, int ifidx, void *pktbuf)
 		}
 #endif /* !PKTPRIO_OVERRIDE */
 	}
-
 #if defined(BCM_ROUTER_DHD)
 	traffic_mgmt_pkt_set_prio(dhdp, pktbuf);
 
@@ -4406,12 +4428,14 @@ BCMFASTPATH(dhd_start_xmit)(struct sk_buff *skb, struct net_device *net)
 
 	DHD_GENERAL_LOCK(&dhd->pub, flags);
 	if (DHD_BUS_CHECK_SUSPEND_OR_SUSPEND_IN_PROGRESS(&dhd->pub)) {
-		DHD_ERROR(("%s: bus is in suspend(%d) or suspending(0x%x) state!!\n",
+		DHD_ERROR_RLMT(("%s: bus is in suspend(%d) or suspending(0x%x) state!!\n",
 			__FUNCTION__, dhd->pub.busstate, dhd->pub.dhd_bus_busy_state));
 		DHD_BUS_BUSY_CLEAR_IN_TX(&dhd->pub);
 #ifdef PCIE_FULL_DONGLE
-		/* Stop tx queues if suspend is in progress */
-		if (DHD_BUS_CHECK_ANY_SUSPEND_IN_PROGRESS(&dhd->pub)) {
+		/* Stop tx queues if suspend is in progress or suspended */
+		if (DHD_BUS_CHECK_ANY_SUSPEND_IN_PROGRESS(&dhd->pub) ||
+			(dhd->pub.busstate == DHD_BUS_SUSPEND &&
+			!DHD_BUS_BUSY_CHECK_RESUME_IN_PROGRESS(&dhd->pub))) {
 			dhd_bus_stop_queue(dhd->pub.bus);
 		}
 #endif /* PCIE_FULL_DONGLE */
@@ -4644,7 +4668,7 @@ BCMFASTPATH(dhd_start_xmit)(struct sk_buff *skb, struct net_device *net)
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 19, 0) && defined(DHD_TCP_PACING_SHIFT)
 #ifndef DHD_DEFAULT_TCP_PACING_SHIFT
-#define DHD_DEFAULT_TCP_PACING_SHIFT 3
+#define DHD_DEFAULT_TCP_PACING_SHIFT 7
 #endif /* DHD_DEFAULT_TCP_PACING_SHIFT */
 	if (skb->sk) {
 		sk_pacing_shift_update(skb->sk, DHD_DEFAULT_TCP_PACING_SHIFT);
@@ -4743,7 +4767,7 @@ void dhd_rx_wq_wakeup(struct work_struct *ptr)
 		pm_runtime_put_autosuspend(dhd_bus_to_dev(pub->bus));
 	}
 	DHD_OS_WAKE_UNLOCK(pub);
-	kfree(work);
+	kvfree(work);
 }
 
 void dhd_start_xmit_wq_adapter(struct work_struct *ptr)
@@ -4761,7 +4785,7 @@ void dhd_start_xmit_wq_adapter(struct work_struct *ptr)
 
 	if (atomic_read(&dhd->pub.block_bus)) {
 		kfree_skb(work->skb);
-		kfree(work);
+		kvfree(work);
 		dhd_netif_start_queue(bus);
 		return;
 	}
@@ -4771,7 +4795,7 @@ void dhd_start_xmit_wq_adapter(struct work_struct *ptr)
 		pm_runtime_mark_last_busy(dhd_bus_to_dev(bus));
 		pm_runtime_put_autosuspend(dhd_bus_to_dev(bus));
 	}
-	kfree(work);
+	kvfree(work);
 	dhd_netif_start_queue(bus);
 
 	if (ret)
@@ -4792,7 +4816,7 @@ BCMFASTPATH(dhd_start_xmit_wrapper)(struct sk_buff *skb, struct net_device *net)
 		dhd_netif_stop_queue(dhd->pub.bus);
 
 		start_xmit_work = (struct dhd_rx_tx_work*)
-			kmalloc(sizeof(*start_xmit_work), GFP_ATOMIC);
+			kvmalloc(sizeof(*start_xmit_work), GFP_KERNEL);
 
 		if (!start_xmit_work) {
 			netdev_err(net,
@@ -4823,7 +4847,7 @@ dhd_bus_wakeup_work(dhd_pub_t *dhdp)
 	struct dhd_rx_tx_work *rx_work;
 	dhd_info_t *dhd = (dhd_info_t *)dhdp->info;
 
-	rx_work = kmalloc(sizeof(*rx_work), GFP_ATOMIC);
+	rx_work = kvmalloc(sizeof(*rx_work), GFP_KERNEL);
 	if (!rx_work) {
 		DHD_ERROR(("%s: start_rx_work alloc error. \n", __FUNCTION__));
 		return;
@@ -4841,7 +4865,7 @@ __dhd_txflowcontrol(dhd_pub_t *dhdp, struct net_device *net, bool state)
 {
 	if (state == ON) {
 		if (!netif_queue_stopped(net)) {
-			DHD_INFO(("%s: Stop Netif Queue\n", __FUNCTION__));
+			DHD_TXFLOWCTL(("%s: Stop Netif Queue\n", __FUNCTION__));
 			netif_stop_queue(net);
 		} else {
 			DHD_LOG_MEM(("%s: Netif Queue already stopped\n", __FUNCTION__));
@@ -4850,7 +4874,7 @@ __dhd_txflowcontrol(dhd_pub_t *dhdp, struct net_device *net, bool state)
 
 	if (state == OFF) {
 		if (netif_queue_stopped(net)) {
-			DHD_INFO(("%s: Start Netif Queue\n", __FUNCTION__));
+			DHD_TXFLOWCTL(("%s: Start Netif Queue\n", __FUNCTION__));
 			netif_wake_queue(net);
 		} else {
 			DHD_LOG_MEM(("%s: Netif Queue already started\n", __FUNCTION__));
@@ -6201,9 +6225,12 @@ dhd_rx_frame(dhd_pub_t *dhdp, int ifidx, void *pktbuf, int numpkt, uint8 chan)
 		dhd_rx_pkt_dump(dhdp, ifidx, dump_data, len);
 		dhd_handle_pktdata(dhdp, ifidx, skb, dump_data, FALSE,
 			len, NULL, NULL, FALSE, pkt_wake, TRUE);
-#if defined(DHD_WAKE_STATUS) && defined(DHD_WAKEPKT_DUMP)
+#if defined(DHD_WAKE_STATUS)
 		if (pkt_wake) {
+			DHD_ERROR(("##### dhdpcie_host_wake caused by packets\n"));
+#if defined(DHD_WAKEPKT_DUMP)
 			dhd_prhex("[wakepkt_dump]", (char*)dump_data, MIN(len, 64), DHD_ERROR_VAL);
+#endif /* DHD_WAKEPKT_DUMP */
 			DHD_ERROR(("config check in_suspend: %d\n", dhdp->in_suspend));
 #ifdef ARP_OFFLOAD_SUPPORT
 			DHD_ERROR(("arp hmac_update:%d \n", dhdp->hmac_updated));
@@ -6212,7 +6239,7 @@ dhd_rx_frame(dhd_pub_t *dhdp, int ifidx, void *pktbuf, int numpkt, uint8 chan)
 			PKTMARK(skb) |= 0x80000000;
 #endif /* DHD_WAKEPKT_SET_MARK */
 		}
-#endif /* DHD_WAKE_STATUS && DHD_WAKEPKT_DUMP */
+#endif /* DHD_WAKE_STATUS */
 
 #ifdef BCMINTERNAL
 		if (dhd->pub.loopback) {
@@ -7216,6 +7243,9 @@ dhd_dpc(ulong data)
 #endif /* DHD_LB_STATS && PCIE_FULL_DONGLE */
 		if (dhd_bus_dpc(dhd->pub.bus)) {
 			tasklet_schedule(&dhd->tasklet);
+			dhd_plat_report_bh_sched(dhd->pub.plat_info, 1);
+		} else {
+			dhd_plat_report_bh_sched(dhd->pub.plat_info, 0);
 		}
 	} else {
 		dhd_bus_stop(dhd->pub.bus, TRUE);
@@ -8062,6 +8092,14 @@ dhd_add_monitor_if(dhd_info_t *dhd)
 	dev->type = ARPHRD_IEEE80211_RADIOTAP;
 
 	dev->netdev_ops = &netdev_monitor_ops;
+
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(4, 11, 9))
+	/* as priv_destructor calls free_netdev, no need to set need_free_netdev */
+	dev->needs_free_netdev = 0;
+	dev->priv_destructor = free_netdev;
+#else /* LINUX_VERSION_CODE >= KERNEL_VERSION(4, 11, 9) */
+	dev->destructor = free_netdev;
+#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(4, 11, 9) */
 
 	if (rtnl_is_locked()) {
 
@@ -8975,7 +9013,9 @@ dhd_ioctl_entry_wrapper(struct net_device *net, struct ifreq *ifr, int cmd)
 #endif /* DHD_PCIE_NATIVE_RUNTIMEPM */
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 19, 0) && defined(DHD_TCP_LIMIT_OUTPUT)
+#ifndef DHD_TCP_LIMIT_OUTPUT_BYTES
 #define DHD_TCP_LIMIT_OUTPUT_BYTES (4 * 1024 * 1024)
+#endif /* DHD_TCP_LIMIT_OUTPUT_BYTES */
 #ifndef TCP_DEFAULT_LIMIT_OUTPUT
 #define TCP_DEFAULT_LIMIT_OUTPUT (256 * 1024)
 #endif /* TSQ_DEFAULT_LIMIT_OUTPUT */
@@ -9188,6 +9228,11 @@ dhd_stop(struct net_device *net)
 	/* Stop all ring buffer */
 	dhd_os_reset_logging(&dhd->pub);
 #endif
+#ifdef DHD_PKT_LOGGING_DBGRING
+	if (dhd_pktlog_ring_reinit(&dhd->pub) != BCME_OK) {
+		DHD_ERROR(("%s: dhd_pktlog_ring_reinit() error.\n", __FUNCTION__));
+	}
+#endif /* DHD_PKT_LOGGING_DBGRING */
 #ifdef APF
 	dhd_dev_apf_delete_filter(net);
 #endif /* APF */
@@ -9792,6 +9837,10 @@ dhd_open(struct net_device *net)
 #endif /* NUM_SCB_MAX_PROBE */
 #endif /* WL_CFG80211 */
 	}
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 19, 0) && defined(DHD_TCP_LIMIT_OUTPUT)
+    dhd_ctrl_tcp_limit_output_bytes(1);
+#endif /* LINUX_VERSION_CODE > 4.19.0 && DHD_TCP_LIMIT_OUTPUT */
 
 	dhd->pub.up = 1;
 #if defined(BCMPCIE) && defined(CONFIG_ARCH_MSM)
@@ -11165,6 +11214,10 @@ dhd_init_static_strs_array(osl_t *osh, dhd_event_log_t *temp, char *str_file, ch
 		temp->rom_raw_sstr_size = logstrs_size;
 		temp->rom_rodata_start = rodata_start;
 		temp->rom_rodata_end = rodata_end;
+	} else {
+		if (raw_fmts) {
+			MFREE(osh, raw_fmts, logstrs_size);
+		}
 	}
 
 	if (fw) {
@@ -11563,6 +11616,17 @@ dhd_attach(osl_t *osh, struct dhd_bus *bus, uint bus_hdrlen)
 #ifdef DHD_DEBUG
 	dll_init(&(dhd->pub.mw_list_head));
 #endif /* DHD_DEBUG */
+
+	/*
+	 * Attach DHD Core Layer to Platform Layer. For non
+	 * Embedded environment, where there is no dependency on platform
+	 * layer, dhd_get_plat_info_size can return 0, if the platform
+	 * layer does not exist or chooses not to implement it.
+	 */
+	dhd->pub.plat_info_size = dhd_plat_get_info_size();
+	if (dhd->pub.plat_info_size) {
+		dhd->pub.plat_info = MALLOCZ(osh, dhd->pub.plat_info_size);
+	}
 
 #ifdef GET_CUSTOM_MAC_ENABLE
 	wifi_platform_get_mac_addr(dhd->adapter, dhd->pub.mac.octet);
@@ -12813,20 +12877,15 @@ dhd_bus_start(dhd_pub_t *dhdp)
 	dhd_bus_l1ss_enable_rc_ep(dhdp->bus, TRUE);
 #endif /* BT_OVER_PCIE */
 
-#if defined(CONFIG_ARCH_EXYNOS) && defined(BCMPCIE)
-#if !defined(CONFIG_SOC_EXYNOS8890) && !defined(SUPPORT_EXYNOS7420)
+#if defined(BCMPCIE)
 	/* XXX: JIRA SWWLAN-139454: Added L1ss enable
 	 * after firmware download completion due to link down issue
 	 * JIRA SWWLAN-142236: Amendment - Changed L1ss enable point
 	 */
-	DHD_ERROR(("%s: Enable L1ss EP side\n", __FUNCTION__));
-#if defined(CONFIG_SOC_GOOGLE)
-	exynos_pcie_rc_l1ss_ctrl(1, PCIE_L1SS_CTRL_WIFI, pcie_ch_num);
-#else
-	exynos_pcie_l1ss_ctrl(1, PCIE_L1SS_CTRL_WIFI);
-#endif /* CONFIG_SOC_GOOGLE */
-#endif /* !CONFIG_SOC_EXYNOS8890 && !SUPPORT_EXYNOS7420 */
-#endif /* CONFIG_ARCH_EXYNOS && BCMPCIE */
+	DHD_RPM(("%s: Enable L1ss EP side\n", __FUNCTION__));
+	dhd_plat_l1ss_ctrl(1);
+#endif /* BCMPCIE */
+
 #if defined(DHD_DEBUG) && defined(BCMSDIO)
 	f2_sync_end = OSL_SYSUPTIME();
 	DHD_ERROR(("Time taken for FW download and F2 ready is: %d msec\n",
@@ -13513,6 +13572,15 @@ dhd_optimised_preinit_ioctls(dhd_pub_t * dhd)
 	uint32 rrm_bcn_req_thrtl_win = RRM_BCNREQ_MAX_CHAN_TIME * 2;
 	uint32 rrm_bcn_req_max_off_chan_time = RRM_BCNREQ_MAX_CHAN_TIME;
 #endif /* WBTEXT && RRM_BCNREQ_MAX_CHAN_TIME */
+#ifdef SUPPORT_MULTIPLE_CLMBLOB
+#ifdef DHD_LINUX_STD_FW_API
+	char customer_clm_file_name[MAX_FILE_LEN] = DHD_CLM_NAME;
+#else
+	char customer_clm_file_name[MAX_FILE_LEN] = VENDOR_PATH CONFIG_BCMDHD_CLM_PATH;
+#endif /* DHD_LINUX_STD_FW_API */
+#endif /* SUPPORT_MULTIPLE_CLMBLOB */
+	char* apply_clm;
+
 #ifdef PKT_FILTER_SUPPORT
 	dhd_pkt_filter_enable = TRUE;
 #endif /* PKT_FILTER_SUPPORT */
@@ -13746,9 +13814,25 @@ dhd_optimised_preinit_ioctls(dhd_pub_t * dhd)
 			dhd->mac.octet, ETHER_ADDR_LEN);
 	}
 
-	if ((ret = dhd_apply_default_clm(dhd, clm_path)) < 0) {
-		DHD_ERROR(("%s: CLM set failed. Ignore and continue initialization.\n", __FUNCTION__));
-		// goto done;
+#ifdef SUPPORT_MULTIPLE_CLMBLOB
+	if (clm_path[0] != '\0') {
+		if (clm_path[strlen(clm_path)-1] == '\n') {
+			clm_path[strlen(clm_path)-1] = '\0';
+		}
+		snprintf(customer_clm_file_name, MAX_FILE_LEN, "%s", clm_path);
+	}
+	if (dhd_get_platform_naming_for_nvram_clmblob_file(customer_clm_file_name) == BCME_OK) {
+		apply_clm = customer_clm_file_name;
+	}
+	else
+#endif /* SUPPORT_MULTIPLE_CLMBLOB */
+	{
+		apply_clm = clm_path;
+	}
+
+	if ((ret = dhd_apply_default_clm(dhd, apply_clm)) < 0) {
+		DHD_ERROR(("%s: CLM set failed. Abort initialization.\n", __FUNCTION__));
+		goto done;
 	}
 
 	DHD_ERROR(("Firmware up: op_mode=0x%04x, MAC="MACDBG"\n",
@@ -14348,6 +14432,14 @@ dhd_legacy_preinit_ioctls(dhd_pub_t *dhd)
 #if defined(SUPPORT_2G_VHT) || defined(SUPPORT_5G_1024QAM_VHT)
 	uint32 vht_features = 0; /* init to 0, will be set based on each support */
 #endif /* SUPPORT_2G_VHT || SUPPORT_5G_1024QAM_VHT */
+#ifdef SUPPORT_MULTIPLE_CLMBLOB
+#ifdef DHD_LINUX_STD_FW_API
+	char customer_clm_file_name[MAX_FILE_LEN] = DHD_CLM_NAME;
+#else
+	char customer_clm_file_name[MAX_FILE_LEN] = VENDOR_PATH CONFIG_BCMDHD_CLM_PATH;
+#endif /* DHD_LINUX_STD_FW_API */
+#endif /* SUPPORT_MULTIPLE_CLMBLOB */
+	char* apply_clm;
 
 #ifdef OEM_ANDROID
 #ifdef DHD_ENABLE_LPC
@@ -14403,7 +14495,9 @@ dhd_legacy_preinit_ioctls(dhd_pub_t *dhd)
 	uint roamvar = 1;
 #endif /* DISABLE_BUILTIN_ROAM */
 #endif /* ROAM_ENABLE */
-
+#ifdef DISABLE_TXACK_ALIVE
+	uint txack_alive = 0;
+#endif
 #if defined(SOFTAP)
 	uint dtim = 1;
 #endif
@@ -14682,7 +14776,22 @@ dhd_legacy_preinit_ioctls(dhd_pub_t *dhd)
 	}
 #endif /* WL_STA_ASSOC_RAND && WL_STA_INIT_RAND */
 
-	if ((ret = dhd_apply_default_clm(dhd, clm_path)) < 0) {
+#ifdef SUPPORT_MULTIPLE_CLMBLOB
+	if (clm_path[0] != '\0') {
+		if (clm_path[strlen(clm_path)-1] == '\n') {
+			clm_path[strlen(clm_path)-1] = '\0';
+		}
+		snprintf(customer_clm_file_name, MAX_FILE_LEN, "%s", clm_path);
+	}
+	if (dhd_get_platform_naming_for_nvram_clmblob_file(customer_clm_file_name) == BCME_OK) {
+		apply_clm = customer_clm_file_name;
+	}
+	else
+#endif /* SUPPORT_MULTIPLE_CLMBLOB */
+	{
+		apply_clm = clm_path;
+	}
+	if ((ret = dhd_apply_default_clm(dhd, apply_clm)) < 0) {
 		DHD_ERROR(("%s: CLM set failed. Ignore and continue initialization.\n", __FUNCTION__));
 		// goto done;
 	}
@@ -14908,6 +15017,12 @@ dhd_legacy_preinit_ioctls(dhd_pub_t *dhd)
 		DHD_ERROR(("%s roam_off failed %d\n", __FUNCTION__, ret));
 	}
 #endif /* ROAM_ENABLE || DISABLE_BUILTIN_ROAM */
+#ifdef DISABLE_TXACK_ALIVE
+	ret = dhd_iovar(dhd, 0, "txack_alive", (char *)&txack_alive, sizeof(txack_alive), NULL, 0, TRUE);
+	if (ret < 0) {
+		DHD_ERROR(("%s txack_alive failed %d\n", __FUNCTION__, ret));
+	}
+#endif
 #if defined(ROAM_ENABLE)
 #ifdef DISABLE_BCNLOSS_ROAM
 	ret = dhd_iovar(dhd, 0, "roam_bcnloss_off", (char *)&roam_bcnloss_off,
@@ -16093,6 +16208,21 @@ dhd_legacy_preinit_ioctls(dhd_pub_t *dhd)
 	dhd_conf_dependency_set(dhd);
 #endif /* READ_CONFIG_FROM_FILE */
 	dhd_set_bandlock(dhd);
+
+#ifdef DHD_WAKE_EVENT_STATUS
+#ifdef CUSTOM_WAKE_REASON_STATS
+	/* Initialization */
+	if (dhd_bus_get_wakecount(dhd)) {
+		int i = 0;
+		wake_counts_t *wcp = dhd_bus_get_wakecount(dhd);
+
+		wcp->rc_event_idx = 0;
+		for (i = 0; i < MAX_WAKE_REASON_STATS; i++) {
+			wcp->rc_event[i] = -1;
+		}
+	}
+#endif /* CUSTOM_WAKE_REASON_STATS */
+#endif /* DHD_WAKE_EVENT_STATUS */
 
 done:
 
@@ -17408,6 +17538,11 @@ dhd_free(dhd_pub_t *dhdp)
 			deinit_dhd_timeouts(&dhd->pub);
 #endif /* REPORT_FATAL_TIMEOUTS */
 
+			/* Free Platform Layer allocations */
+			if (dhd->pub.plat_info) {
+				MFREE(dhdp->osh, dhdp->plat_info, dhdp->plat_info_size);
+			}
+
 			/* If pointer is allocated by dhd_os_prealloc then avoid MFREE */
 			if (dhd != (dhd_info_t *)dhd_os_prealloc(dhdp,
 					DHD_PREALLOC_DHD_INFO, 0, FALSE))
@@ -18633,22 +18768,17 @@ dhd_net_bus_devreset(struct net_device *dev, uint8 flag)
 			dhd->fw_path, dhd->nv_path);
 	}
 #endif /* BCMSDIO */
-#if defined(CONFIG_ARCH_EXYNOS) && defined(BCMPCIE)
-#if !defined(CONFIG_SOC_EXYNOS8890) && !defined(SUPPORT_EXYNOS7420)
+#if defined(BCMPCIE)
 	/* XXX: JIRA SWWLAN-139454: Added L1ss enable
 	 * after firmware download completion due to link down issue
 	 * JIRA SWWLAN-142236: Amendment - Changed L1ss enable point
 	 */
-	DHD_ERROR(("%s Disable L1ss EP side\n", __FUNCTION__));
+	DHD_RPM(("%s Disable L1ss EP side\n", __FUNCTION__));
 	if (flag == FALSE && dhd->pub.busstate == DHD_BUS_DOWN) {
-#if defined(CONFIG_SOC_GOOGLE)
-		exynos_pcie_rc_l1ss_ctrl(0, PCIE_L1SS_CTRL_WIFI, pcie_ch_num);
-#else
-		exynos_pcie_l1ss_ctrl(0, PCIE_L1SS_CTRL_WIFI);
-#endif /* CONFIG_SOC_GOOGLE  */
+		DHD_ERROR(("%s Disable L1ss EP side\n", __FUNCTION__));
+		dhd_plat_l1ss_ctrl(0);
 	}
-#endif /* !CONFIG_SOC_EXYNOS8890 && !defined(SUPPORT_EXYNOS7420)  */
-#endif /* CONFIG_ARCH_EXYNOS && BCMPCIE */
+#endif /* BCMPCIE */
 
 	ret = dhd_bus_devreset(&dhd->pub, flag);
 
@@ -18687,14 +18817,59 @@ int
 dhd_net_bus_suspend(struct net_device *dev)
 {
 	dhd_info_t *dhd = DHD_DEV_INFO(dev);
-	return dhd_bus_suspend(&dhd->pub);
+	uint bitmask = 0xFFFFFFFF;
+	int timeleft = 0;
+	unsigned long flags = 0;
+	int ret = 0;
+
+	DHD_GENERAL_LOCK(&dhd->pub, flags);
+	if (!DHD_BUS_BUSY_CHECK_IDLE(&dhd->pub)) {
+		DHD_BUS_BUSY_SET_SUSPEND_IN_PROGRESS(&dhd->pub);
+		DHD_GENERAL_UNLOCK(&dhd->pub, flags);
+		DHD_ERROR(("%s: wait to clear dhd_bus_busy_state: 0x%x\n",
+			__FUNCTION__, dhd->pub.dhd_bus_busy_state));
+		timeleft = dhd_os_busbusy_wait_bitmask(&dhd->pub,
+				&dhd->pub.dhd_bus_busy_state, bitmask,
+				DHD_BUS_BUSY_SUSPEND_IN_PROGRESS);
+		if ((timeleft == 0) || (timeleft == 1)) {
+			DHD_ERROR(("%s: Timed out dhd_bus_busy_state=0x%x\n",
+				__FUNCTION__, dhd->pub.dhd_bus_busy_state));
+			ASSERT(0);
+		}
+	} else {
+		DHD_BUS_BUSY_SET_SUSPEND_IN_PROGRESS(&dhd->pub);
+		DHD_GENERAL_UNLOCK(&dhd->pub, flags);
+	}
+
+	ret = dhd_bus_suspend(&dhd->pub);
+
+	DHD_GENERAL_LOCK(&dhd->pub, flags);
+	DHD_BUS_BUSY_CLEAR_SUSPEND_IN_PROGRESS(&dhd->pub);
+	dhd_os_busbusy_wake(&dhd->pub);
+	DHD_GENERAL_UNLOCK(&dhd->pub, flags);
+
+	return ret;
 }
 
 int
 dhd_net_bus_resume(struct net_device *dev, uint8 stage)
 {
 	dhd_info_t *dhd = DHD_DEV_INFO(dev);
-	return dhd_bus_resume(&dhd->pub, stage);
+	unsigned long flags = 0;
+	int ret = 0;
+
+	DHD_GENERAL_LOCK(&dhd->pub, flags);
+	DHD_BUS_BUSY_SET_RESUME_IN_PROGRESS(&dhd->pub);
+	DHD_GENERAL_UNLOCK(&dhd->pub, flags);
+
+	ret = dhd_bus_resume(&dhd->pub, stage);
+
+	DHD_GENERAL_LOCK(&dhd->pub, flags);
+	DHD_BUS_BUSY_CLEAR_RESUME_IN_PROGRESS(&dhd->pub);
+	dhd_os_busbusy_wake(&dhd->pub);
+	DHD_GENERAL_UNLOCK(&dhd->pub, flags);
+
+	return ret;
 }
 
 #endif /* BCMSDIO || BCMPCIE */
@@ -19028,9 +19203,26 @@ dhd_dev_get_feature_set(struct net_device *dev)
 	feature_set |= WIFI_FEATURE_USE_BODY_HEAD_SAR;
 #endif /* WL_SAR_TX_POWER */
 #ifdef WL_STATIC_IF
+#ifndef APSTA_NON_CONCURRENT
 	feature_set |= WIFI_FEATURE_AP_STA;
+#endif /* APSTA_NON_CONCURRENT */
 #endif /* WL_STATIC_IF */
 	return feature_set;
+}
+
+int
+dhd_dev_indoor_cfg(struct net_device *dev, u8 enable)
+{
+	dhd_info_t *dhd = *(dhd_info_t **)netdev_priv(dev);
+	int ret = 0;
+	uint indoor = enable;
+
+	ret = dhd_wl_ioctl_cmd(&(dhd->pub), WLC_SET_INDOOR, (char *)&indoor,
+			sizeof(indoor), TRUE, 0);
+	if (ret != BCME_OK) {
+		DHD_ERROR(("%s: Unable to set INDOOR %d, ret=%d\n", __FUNCTION__, indoor, ret));
+	}
+	return ret;
 }
 
 int
@@ -21834,6 +22026,10 @@ void dhd_set_version_info(dhd_pub_t *dhdp, char *fw)
 	i += snprintf(&info_string[i], sizeof(info_string) - i,
 		"\n  Chip: %x Rev %x Pkg %x", dhd_bus_chip_id(dhdp),
 		dhd_bus_chiprev_id(dhdp), dhd_bus_chippkg_id(dhdp));
+#if defined(USE_CID_CHECK)
+	i += snprintf(&info_string[i], sizeof(info_string) - i,
+		" VID %x", cur_vid_info);
+#endif /* USE_CID_CHECK */
 }
 #endif /* BCMSDIO || BCMPCIE */
 int dhd_ioctl_entry_local(struct net_device *net, wl_ioctl_t *ioc, int cmd)
@@ -25472,7 +25668,7 @@ void* dhd_os_create_buzzz_thread(void)
 {
 	tsk_ctl_t *thr_buzzz_ctl = NULL;
 
-	thr_buzzz_ctl = kmalloc(sizeof(tsk_ctl_t), GFP_KERNEL);
+	thr_buzzz_ctl = kvmalloc(sizeof(tsk_ctl_t), GFP_KERNEL);
 	if (!thr_buzzz_ctl) {
 		return NULL;
 	}
@@ -25491,7 +25687,7 @@ void dhd_os_destroy_buzzz_thread(void *thr_hdl)
 	}
 
 	PROC_STOP(thr_buzzz_ctl);
-	kfree(thr_buzzz_ctl);
+	kvfree(thr_buzzz_ctl);
 }
 
 void dhd_os_sched_buzzz_thread(void *thr_hdl)

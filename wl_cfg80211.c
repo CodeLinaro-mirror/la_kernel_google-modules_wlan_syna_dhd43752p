@@ -460,6 +460,8 @@ static bool wl_cfg80211_wbtext_send_btm_query(struct bcm_cfg80211 *cfg, struct n
 	struct wl_profile *profile);
 static void wl_cfg80211_wbtext_set_wnm_maxidle(struct bcm_cfg80211 *cfg, struct net_device *dev);
 static int wl_cfg80211_recv_nbr_resp(struct net_device *dev, uint8 *body, uint body_len);
+#else
+static void wl_cfg80211_join_pref_reset_conf(struct bcm_cfg80211 *cfg, struct net_device *ndev);
 #endif /* WBTEXT */
 
 #ifdef RTT_SUPPORT
@@ -471,6 +473,8 @@ static s32 wl_cfg80211_bssload_report_event_handler(struct bcm_cfg80211 *cfg,
 	bcm_struct_cfgdev *cfgdev, const wl_event_msg_t *e, void *data);
 static s32 wl_cfg80211_start_bssload_report(struct net_device *ndev);
 #endif /* WL_CHAN_UTIL */
+static int wl_get_p2p_disc_ies(struct bcm_cfg80211 *cfg,
+	struct wireless_dev *wdev, u8 **p2p_ie, u16 *p2p_ie_len);
 
 bool wl_legacy_chip_check(struct bcm_cfg80211 *cfg, struct net_device *ndev);
 
@@ -508,6 +512,7 @@ static const uchar disco_bcnloss_vsie[] = {
 };
 #endif /* WL_ANALYTICS */
 
+static void wl_cfg80211_recovery_handler(struct work_struct *work);
 static int wl_vndr_ies_get_vendor_oui(struct bcm_cfg80211 *cfg,
 		struct net_device *ndev, char *vndr_oui, u32 vndr_oui_len);
 static void wl_vndr_ies_clear_vendor_oui_list(struct bcm_cfg80211 *cfg);
@@ -795,7 +800,7 @@ static s32 wl_set_auth_type(struct net_device *dev,
 static s32 wl_set_set_cipher(struct net_device *dev,
 	struct cfg80211_connect_params *sme);
 static s32 wl_set_key_mgmt(struct net_device *dev,
-	struct cfg80211_connect_params *sme);
+	struct cfg80211_connect_params *sme, wlcfg_assoc_info_t *assoc_info);
 static s32 wl_set_set_sharedkey(struct net_device *dev,
 	struct cfg80211_connect_params *sme);
 #ifdef WL_FILS
@@ -2096,6 +2101,11 @@ wl_wlfc_enable(struct bcm_cfg80211 *cfg, bool enable)
 #endif /* PROP_TXSTATUS_VSDB */
 }
 
+#ifdef P2P_MCHAN_TUNING
+char str_mchanbw_min[] = "20";
+char str_mchanbw_def[] = "50";
+#endif /* P2P_MCHAN_TUNING */
+
 struct wireless_dev *
 wl_cfg80211_p2p_if_add(struct bcm_cfg80211 *cfg,
 	wl_iftype_t wl_iftype,
@@ -2198,6 +2208,11 @@ wl_cfg80211_p2p_if_add(struct bcm_cfg80211 *cfg,
 
 		WL_ERR((" virtual interface(%s) is "
 			"created net attach done\n", cfg->p2p->vir_ifname));
+
+#ifdef P2P_MCHAN_TUNING
+		wl_cfg80211_increase_p2p_bw(bcmcfg_to_prmry_ndev(cfg),
+			str_mchanbw_min, strlen(str_mchanbw_min));
+#endif /* P2P_MCHAN_TUNING */
 #if defined(BCMDONGLEHOST)
 		dhd_mode = (wl_iftype == WL_IF_TYPE_P2P_GC) ?
 			DHD_FLAG_P2P_GC_MODE : DHD_FLAG_P2P_GO_MODE;
@@ -2438,6 +2453,10 @@ wl_cfg80211_p2p_if_del(struct wiphy *wiphy, struct wireless_dev *wdev)
 			err = -EINVAL;
 		}
 	}
+#ifdef P2P_MCHAN_TUNING
+	wl_cfg80211_increase_p2p_bw(bcmcfg_to_prmry_ndev(cfg),
+		str_mchanbw_def, strlen(str_mchanbw_def));
+#endif /* P2P_MCHAN_TUNING */
 
 fail:
 	/* Even in failure case, attempt to remove the host data structure.
@@ -5046,7 +5065,6 @@ wl_set_wsec_info_algos(struct net_device *dev, uint32 algos, uint32 mask)
 }
 #endif /* WL_GCMP */
 
-#ifdef WL_SAE
 s32
 wl_cfg80211_set_wsec_info(struct net_device *dev, uint32 *data,
 	uint16 data_len, int tag)
@@ -5063,7 +5081,7 @@ wl_cfg80211_set_wsec_info(struct net_device *dev, uint32 *data,
 		return BCME_ERROR;
 	}
 
-	if (data_len > WLC_IOCTL_SMLEN) {
+	if (data_len > WLC_IOCTL_MEDLEN) {
 		err = BCME_BADLEN;
 		goto exit;
 	}
@@ -5098,11 +5116,12 @@ wl_cfg80211_set_wsec_info(struct net_device *dev, uint32 *data,
 	}
 
 exit:
-	if (buf)
+	if (buf) {
+		bzero(buf, sizeof(wl_wsec_info_t) + data_len);
 		MFREE(cfg->osh, buf, sizeof(wl_wsec_info_t) + data_len);
+	}
 	return err;
 }
-#endif /* SAE */
 
 #ifdef MFP
 static s32
@@ -5414,8 +5433,154 @@ wl_fils_toggle_roaming(struct net_device *dev, u32 auth_type)
 #endif /* !WL_FILS_ROAM_OFFLD && WL_FILS */
 #endif /* WL_FILS */
 
+/* Set Passphrase w.r.t SSID */
 static s32
-wl_set_key_mgmt(struct net_device *dev, struct cfg80211_connect_params *sme)
+wl_set_passphrase(struct net_device *dev,
+	struct cfg80211_connect_params *sme)
+{
+	struct net_info *_net_info;
+	struct bcm_cfg80211 *cfg = wl_get_cfg(dev);
+	wl_config_passphrase_t pp_config;
+	int err = BCME_OK;
+
+	bzero(&pp_config, sizeof(wl_config_passphrase_t));
+	_net_info = wl_get_netinfo_by_netdev(cfg, dev);
+
+	if (_net_info == NULL) {
+		WL_ERR(("net_info not found for iface %s", dev->name));
+		err = BCME_BADARG;
+		goto done;
+	}
+
+	/* Backward compat code till wpa_supp RB: 208505 is given to SS */
+	if (_net_info->passphrase_len == 0) {
+		WL_INFORM(("Passphrase not set ..Skip config\n"));
+		goto done;
+	}
+
+	if ((sme->ssid_len == 0) || (_net_info->passphrase_len == 0)) {
+		WL_ERR(("Invalid config ssid_len %zu passphrase_len %d",
+			sme->ssid_len, _net_info->passphrase_len));
+		err = BCME_BADARG;
+		goto done;
+	}
+
+	WL_INFORM(("Passphrase config: ssid len %zu passphrase len %d\n",
+		sme->ssid_len, _net_info->passphrase_len));
+	pp_config.ssid = sme->ssid;
+	pp_config.ssid_len = sme->ssid_len;
+	pp_config.passphrase = _net_info->passphrase;
+	pp_config.passphrase_len = _net_info->passphrase_len;
+
+	err = wl_cfg80211_config_passphrase(cfg, dev, &pp_config);
+
+done:
+	return err;
+}
+
+static void
+wl_prepare_joinpref_tuples(uint8 **pref_buf, u32 akm, u32 pairwise_cipher, u32 mcast_cipher)
+{
+	u32 val = 0;
+
+	/* Update AKM in tuple */
+	val = bcmswap32(akm);
+	/* memcpy_s return is typecast to void since we have JOIN_PREF_MAX_WPA_TUPLES check */
+	(void)memcpy_s(*pref_buf, sizeof(u32), (uint8 *)&val, sizeof(u32));
+	*pref_buf += WPA_SUITE_LEN;
+	/* Set unicast cipher in tuple */
+	val = bcmswap32(pairwise_cipher);
+	(void)memcpy_s(*pref_buf, sizeof(u32), (uint8 *)&val, sizeof(u32));
+	*pref_buf += WPA_SUITE_LEN;
+	/* Set multicast cipher tuple */
+	val = bcmswap32(mcast_cipher);
+	(void)memcpy_s(*pref_buf, sizeof(u32), (uint8 *)&val, sizeof(u32));
+	*pref_buf += WPA_SUITE_LEN;
+
+}
+
+static s32
+wl_set_multi_akm(struct net_device *dev, struct bcm_cfg80211 *cfg,
+	struct cfg80211_connect_params *sme, wlcfg_assoc_info_t *assoc_info)
+{
+	int num_tuples = 0;
+	char smbuf[WLC_IOCTL_SMLEN];
+	uint8 buf[JOIN_PREF_MAX_BUF_SIZE];
+	uint8 *pref = buf;
+	int j;
+	int total_bytes = 0;
+	u32 multi_akm = 0;
+	s32 err = 0;
+
+	/* Check for valid set AKM combinations */
+	for (j = 0; j < sme->crypto.n_akm_suites; j++) {
+		multi_akm |= wl_rsn_akm_wpa_auth_lookup(sme->crypto.akm_suites[j]);
+	}
+
+	/* Currently supplicant layer multi-AKM is support is restricted to
+	* SAE and WPA2PSK for seamless roaming
+	*/
+	if (multi_akm == (WPA3_AUTH_SAE_PSK | WPA2_AUTH_PSK)) {
+		/* Set auto_wpa_enabled to avoid wpa ie plumb */
+		assoc_info->auto_wpa_enabled = TRUE;
+		/* Update seamless_psk for AKMs needing psk plumb */
+		assoc_info->seamless_psk = TRUE;
+	} else {
+		WL_ERR(("Invalid MultiAKM combination 0x%x\n", multi_akm));
+		return -EINVAL;
+	}
+
+	bzero(buf, sizeof(buf));
+	/* Increment the num_tuples value whenever new joinpref tuple is added */
+	num_tuples = 2;
+
+	if (num_tuples <= JOIN_PREF_MAX_WPA_TUPLES) {
+
+		/* Add WL_JOIN_PREF_RSSI for old firmware version */
+		*pref++ = WL_JOIN_PREF_RSSI;
+		*pref++ = JOIN_PREF_RSSI_LEN;
+		*pref++ = 0;
+		*pref++ = 0;
+		total_bytes = JOIN_PREF_RSSI_SIZE;
+
+		*pref++ = WL_JOIN_PREF_WPA;
+		*pref++ = (JOIN_PREF_WPA_TUPLE_SIZE * num_tuples) + 2;
+		*pref++ = 0;
+		*pref++ = (uint8)num_tuples;
+		total_bytes += JOIN_PREF_WPA_HDR_SIZE +
+			(JOIN_PREF_WPA_TUPLE_SIZE * num_tuples);
+	} else {
+		WL_ERR(("Too many wpa configs for join_pref\n"));
+		return -EINVAL;
+	}
+
+	/* Update tuples in akm-ucipher-mcipher format required for join_pref, the order of
+	* tuple defines the AKM preference, the first addition being the highest preference
+	*/
+	wl_prepare_joinpref_tuples(&pref, WLAN_AKM_SUITE_SAE,
+		WLAN_CIPHER_SUITE_CCMP, WLAN_CIPHER_SUITE_CCMP);
+	wl_prepare_joinpref_tuples(&pref, WLAN_AKM_SUITE_PSK,
+		WLAN_CIPHER_SUITE_CCMP, WLAN_CIPHER_SUITE_CCMP);
+
+#ifdef MFP
+	if ((err = wl_cfg80211_set_mfp(cfg, dev, sme)) < 0) {
+		WL_ERR(("MFP set failed err:%d\n", err));
+		return -EINVAL;
+	}
+#endif /* MFP */
+
+	err = wldev_iovar_setbuf(dev, "join_pref", buf, total_bytes,
+		smbuf, sizeof(smbuf), NULL);
+	if (err) {
+		WL_ERR(("Failed to set join_pref, error = %d\n", err));
+	}
+
+	return err;
+}
+
+static s32
+wl_set_key_mgmt(struct net_device *dev, struct cfg80211_connect_params *sme,
+	wlcfg_assoc_info_t *assoc_info)
 {
 	struct bcm_cfg80211 *cfg = wl_get_cfg(dev);
 	struct wl_security *sec;
@@ -5429,153 +5594,169 @@ wl_set_key_mgmt(struct net_device *dev, struct cfg80211_connect_params *sme)
 	}
 
 	if (sme->crypto.n_akm_suites) {
-		err = wldev_iovar_getint(dev, "wpa_auth", &val);
-		if (unlikely(err)) {
-			WL_ERR(("could not get wpa_auth (%d)\n", err));
-			return err;
-		}
-		if (val & (WPA_AUTH_PSK |
-#ifdef BCMCCX
-			WPA_AUTH_CCKM |
-#endif
-			WPA_AUTH_UNSPECIFIED)) {
-			switch (sme->crypto.akm_suites[0]) {
-			case WLAN_AKM_SUITE_8021X:
-				val = WPA_AUTH_UNSPECIFIED;
-				break;
-			case WLAN_AKM_SUITE_PSK:
-				val = WPA_AUTH_PSK;
-				break;
-#ifdef BCMCCX
-			case WLAN_AKM_SUITE_CCKM:
-				val = WPA_AUTH_CCKM;
-				break;
-#endif
-			default:
-				WL_ERR(("invalid akm suite (0x%x)\n",
-					sme->crypto.akm_suites[0]));
-				return -EINVAL;
+		WL_DBG(("No of akms %d 0x%x 0x%x\n", sme->crypto.n_akm_suites,
+			sme->crypto.akm_suites[0], sme->crypto.akm_suites[1]));
+		if (sme->crypto.n_akm_suites > 1) {
+			err = wl_set_multi_akm(dev, cfg, sme, assoc_info);
+			if (unlikely(err)) {
+				WL_ERR(("Failed to set multi akm key mgmt err = %d\n", err));
+				return err;
 			}
-		} else if (val & (WPA2_AUTH_PSK |
+		} else {
+			err = wldev_iovar_getint(dev, "wpa_auth", &val);
+			if (unlikely(err)) {
+				WL_ERR(("could not get wpa_auth (%d)\n", err));
+				return err;
+			}
+			if (val & (WPA_AUTH_PSK |
 #ifdef BCMCCX
-			WPA2_AUTH_CCKM |
+				WPA_AUTH_CCKM |
 #endif
-			WPA2_AUTH_UNSPECIFIED)) {
-			switch (sme->crypto.akm_suites[0]) {
+				WPA_AUTH_UNSPECIFIED)) {
+				switch (sme->crypto.akm_suites[0]) {
+				case WLAN_AKM_SUITE_8021X:
+					val = WPA_AUTH_UNSPECIFIED;
+					break;
+				case WLAN_AKM_SUITE_PSK:
+					val = WPA_AUTH_PSK;
+					break;
+#ifdef BCMCCX
+				case WLAN_AKM_SUITE_CCKM:
+					val = WPA_AUTH_CCKM;
+					break;
+#endif
+				default:
+					WL_ERR(("invalid akm suite (0x%x)\n",
+						sme->crypto.akm_suites[0]));
+					return -EINVAL;
+				}
+			} else if (val & (WPA2_AUTH_PSK |
+#ifdef BCMCCX
+				WPA2_AUTH_CCKM |
+#endif
+				WPA2_AUTH_UNSPECIFIED)) {
+				switch (sme->crypto.akm_suites[0]) {
 #ifdef MFP
 
 #ifdef CUSTOMER_HW6
-			case WL_AKM_SUITE_SHA256_1X:
-				if (wl_customer6_legacy_chip_check(cfg,	dev)) {
-					val = WPA2_AUTH_UNSPECIFIED;
-				} else {
-					val = WPA2_AUTH_1X_SHA256;
-				}
-				break;
-			case WL_AKM_SUITE_SHA256_PSK:
-				if (wl_customer6_legacy_chip_check(cfg,	dev)) {
-					val = WPA2_AUTH_PSK;
-				} else {
-					val = WPA2_AUTH_PSK_SHA256;
-				}
-				break;
+				case WL_AKM_SUITE_SHA256_1X:
+					if (wl_customer6_legacy_chip_check(cfg,	dev)) {
+						val = WPA2_AUTH_UNSPECIFIED;
+					} else {
+						val = WPA2_AUTH_1X_SHA256;
+					}
+					break;
+				case WL_AKM_SUITE_SHA256_PSK:
+					if (wl_customer6_legacy_chip_check(cfg,	dev)) {
+						val = WPA2_AUTH_PSK;
+					} else {
+						val = WPA2_AUTH_PSK_SHA256;
+					}
+					break;
 #endif /* CUSTOMER_HW6 */
 
 #ifndef CUSTOMER_HW6
-			case WL_AKM_SUITE_SHA256_1X:
-				val = WPA2_AUTH_1X_SHA256;
-				break;
-			case WL_AKM_SUITE_SHA256_PSK:
-				val = WPA2_AUTH_PSK_SHA256;
-				break;
+				case WL_AKM_SUITE_SHA256_1X:
+					val = WPA2_AUTH_1X_SHA256;
+					break;
+				case WL_AKM_SUITE_SHA256_PSK:
+					val = WPA2_AUTH_PSK_SHA256;
+					break;
 #endif /* CUSTOMER_HW6 */
 #endif /* MFP */
 #ifdef BCMCCX
-			case WLAN_AKM_SUITE_CCKM:
-				val = WPA2_AUTH_CCKM;
-				break;
+				case WLAN_AKM_SUITE_CCKM:
+					val = WPA2_AUTH_CCKM;
+					break;
 #endif
-			case WLAN_AKM_SUITE_8021X:
-			case WLAN_AKM_SUITE_PSK:
+				case WLAN_AKM_SUITE_8021X:
+				case WLAN_AKM_SUITE_PSK:
 #if defined(WLFBT) && defined(WLAN_AKM_SUITE_FT_8021X)
-			case WLAN_AKM_SUITE_FT_8021X:
+				case WLAN_AKM_SUITE_FT_8021X:
 #endif
 #if defined(WLFBT) && defined(WLAN_AKM_SUITE_FT_PSK)
-			case WLAN_AKM_SUITE_FT_PSK:
+				case WLAN_AKM_SUITE_FT_PSK:
 #endif
-			case WLAN_AKM_SUITE_FILS_SHA256:
-			case WLAN_AKM_SUITE_FILS_SHA384:
-			case WLAN_AKM_SUITE_8021X_SUITE_B:
-			case WLAN_AKM_SUITE_8021X_SUITE_B_192:
+				case WLAN_AKM_SUITE_FILS_SHA256:
+				case WLAN_AKM_SUITE_FILS_SHA384:
+				case WLAN_AKM_SUITE_8021X_SUITE_B:
+				case WLAN_AKM_SUITE_8021X_SUITE_B_192:
 #ifdef WL_OWE
-			case WLAN_AKM_SUITE_OWE:
+				case WLAN_AKM_SUITE_OWE:
 #endif /* WL_OWE */
 #if defined(WL_SAE) || defined(WL_CLIENT_SAE)
-			case WLAN_AKM_SUITE_SAE:
+				case WLAN_AKM_SUITE_SAE:
 #endif /* WL_SAE || WL_CLIENT_SAE */
 #ifdef WL_SAE_FT
-			case WLAN_AKM_SUITE_FT_OVER_SAE:
+				case WLAN_AKM_SUITE_FT_OVER_SAE:
 #endif /* WL_SAE_FT */
-			case WLAN_AKM_SUITE_DPP:
-			case WLAN_AKM_SUITE_FT_8021X_SHA384:
-				val = wl_rsn_akm_wpa_auth_lookup(sme->crypto.akm_suites[0]);
-				break;
-			case WLAN_AKM_SUITE_FT_FILS_SHA256:
-				val = WPA2_AUTH_FILS_SHA256 | WPA2_AUTH_FT;
-				break;
-			case WLAN_AKM_SUITE_FT_FILS_SHA384:
-				val = WPA2_AUTH_FILS_SHA384 | WPA2_AUTH_FT;
-				break;
-			default:
-				WL_ERR(("invalid akm suite (0x%x)\n",
-					sme->crypto.akm_suites[0]));
-				return -EINVAL;
+				case WLAN_AKM_SUITE_DPP:
+				case WLAN_AKM_SUITE_FT_8021X_SHA384:
+					val = wl_rsn_akm_wpa_auth_lookup(sme->crypto.akm_suites[0]);
+					break;
+				case WLAN_AKM_SUITE_FT_FILS_SHA256:
+					val = WPA2_AUTH_FILS_SHA256 | WPA2_AUTH_FT;
+					break;
+				case WLAN_AKM_SUITE_FT_FILS_SHA384:
+					val = WPA2_AUTH_FILS_SHA384 | WPA2_AUTH_FT;
+					break;
+				default:
+					WL_ERR(("invalid akm suite (0x%x)\n",
+						sme->crypto.akm_suites[0]));
+					return -EINVAL;
+				}
 			}
-		}
 
 #ifdef BCMWAPI_WPI
-		else if (val & (WAPI_AUTH_PSK | WAPI_AUTH_UNSPECIFIED)) {
-			switch (sme->crypto.akm_suites[0]) {
-			case WLAN_AKM_SUITE_WAPI_CERT:
-				val = WAPI_AUTH_UNSPECIFIED;
-				break;
-			case WLAN_AKM_SUITE_WAPI_PSK:
-				val = WAPI_AUTH_PSK;
-				break;
-			default:
-				WL_ERR(("invalid akm suite (0x%x)\n",
-					sme->crypto.akm_suites[0]));
-				return -EINVAL;
+			else if (val & (WAPI_AUTH_PSK | WAPI_AUTH_UNSPECIFIED)) {
+				switch (sme->crypto.akm_suites[0]) {
+				case WLAN_AKM_SUITE_WAPI_CERT:
+					val = WAPI_AUTH_UNSPECIFIED;
+					break;
+				case WLAN_AKM_SUITE_WAPI_PSK:
+					val = WAPI_AUTH_PSK;
+					break;
+				default:
+					WL_ERR(("invalid akm suite (0x%x)\n",
+						sme->crypto.akm_suites[0]));
+					return -EINVAL;
+				}
 			}
-		}
 #endif
 
 #ifdef WL_FILS
 #if !defined(WL_FILS_ROAM_OFFLD)
-	err = wl_fils_toggle_roaming(dev, val);
-	if (unlikely(err)) {
-		return err;
-	}
+			err = wl_fils_toggle_roaming(dev, val);
+			if (unlikely(err)) {
+				return err;
+			}
 #endif /* !WL_FILS_ROAM_OFFLD */
 #endif /* !WL_FILS */
 
 #ifdef MFP
-		if ((err = wl_cfg80211_set_mfp(cfg, dev, sme)) < 0) {
-			WL_ERR(("MFP set failed err:%d\n", err));
-			return -EINVAL;
-		}
+			if ((err = wl_cfg80211_set_mfp(cfg, dev, sme)) < 0) {
+				WL_ERR(("MFP set failed err:%d\n", err));
+				return -EINVAL;
+			}
 #endif /* MFP */
 
-		WL_DBG_MEM(("[%s] wl wpa_auth to 0x%x\n", dev->name, val));
-		err = wldev_iovar_setint_bsscfg(dev, "wpa_auth", val, bssidx);
-		if (unlikely(err)) {
-			WL_ERR(("could not set wpa_auth (0x%x)\n", err));
-			return err;
+			WL_DBG_MEM(("[%s] wl wpa_auth to 0x%x\n", dev->name, val));
+			err = wldev_iovar_setint_bsscfg(dev, "wpa_auth", val, bssidx);
+			if (unlikely(err)) {
+				WL_ERR(("could not set wpa_auth (0x%x)\n", err));
+				return err;
+			}
 		}
 	}
 	sec = wl_read_prof(cfg, dev, WL_PROF_SEC);
-	sec->wpa_auth = sme->crypto.akm_suites[0];
-	sec->fw_wpa_auth = val;
+	if (assoc_info->auto_wpa_enabled == TRUE) {
+		/* Set to value 0 indicating multi-akm configuration */
+		sec->wpa_auth = 0;
+		sec->fw_wpa_auth = 0;
+	} else {
+		sec->wpa_auth = sme->crypto.akm_suites[0];
+		sec->fw_wpa_auth = val;
+	}
 
 	return err;
 }
@@ -5586,10 +5767,11 @@ wl_set_set_sharedkey(struct net_device *dev,
 {
 	struct bcm_cfg80211 *cfg = wl_get_cfg(dev);
 	struct wl_security *sec;
-	struct wl_wsec_key key;
+	struct wl_wsec_key key = {0};
 	s32 val;
 	s32 err = 0;
 	s32 bssidx;
+	uint8 iov_buf[WLC_IOCTL_SMLEN] = {0};
 
 	if ((bssidx = wl_get_bssidx_by_wdev(cfg, dev->ieee80211_ptr)) < 0) {
 		WL_ERR(("Find p2p index from wdev(%p) failed\n", dev->ieee80211_ptr));
@@ -5616,16 +5798,22 @@ wl_set_set_sharedkey(struct net_device *dev,
 			key.index = (u32) sme->key_idx;
 			if (unlikely(key.len > sizeof(key.data))) {
 				WL_ERR(("Too long key length (%u)\n", key.len));
-				return -EINVAL;
+				err = -EINVAL;
+				goto exit;
 			}
-			memcpy(key.data, sme->key, key.len);
+			if (memcpy_s(key.data, sizeof(key.data), sme->key,
+				key.len) != BCME_OK) {
+				err = -EINVAL;
+				goto exit;
+			}
 			if ((sec->cipher_pairwise == WLAN_CIPHER_SUITE_WEP40) ||
 			    (sec->cipher_pairwise == WLAN_CIPHER_SUITE_WEP104)) {
 				key.algo = wl_rsn_cipher_wsec_key_algo_lookup(sec->cipher_pairwise);
 			} else {
 				WL_ERR(("Invalid algorithm (%d)\n",
 					sme->crypto.ciphers_pairwise[0]));
-				return -EINVAL;
+				err = -EINVAL;
+				goto exit;
 			}
 			/* Set the new key/index */
 			WL_DBG(("key length (%d) key index (%d) algo (%d)\n",
@@ -5633,10 +5821,11 @@ wl_set_set_sharedkey(struct net_device *dev,
 			WL_DBG(("key \"%s\"\n", key.data));
 			swap_key_from_BE(&key);
 			err = wldev_iovar_setbuf_bsscfg(dev, "wsec_key", &key, sizeof(key),
-				cfg->ioctl_buf, WLC_IOCTL_MAXLEN, bssidx, &cfg->ioctl_buf_sync);
+				iov_buf, WLC_IOCTL_SMLEN, bssidx, NULL);
 			if (unlikely(err)) {
 				WL_ERR(("WLC_SET_KEY error (%d)\n", err));
-				return err;
+				err = -EINVAL;
+				goto exit;
 			}
 			WL_INFORM_MEM(("key applied to fw\n"));
 			if (sec->auth_type == NL80211_AUTHTYPE_SHARED_KEY) {
@@ -5645,11 +5834,16 @@ wl_set_set_sharedkey(struct net_device *dev,
 				err = wldev_iovar_setint_bsscfg(dev, "auth", val, bssidx);
 				if (unlikely(err)) {
 					WL_ERR(("set auth failed (%d)\n", err));
-					return err;
+					err = -EINVAL;
+					goto exit;
 				}
 			}
 		}
 	}
+exit:
+	bzero(&key, sizeof(key));
+	bzero(iov_buf, sizeof(iov_buf));
+
 	return err;
 }
 
@@ -5946,8 +6140,8 @@ wl_do_preassoc_ops(struct bcm_cfg80211 *cfg,
 }
 
 static s32
-wl_config_assoc_security(struct bcm_cfg80211 *cfg,
-	struct net_device *dev, struct cfg80211_connect_params *sme)
+wl_config_assoc_security(struct bcm_cfg80211 *cfg, struct net_device *dev,
+	struct cfg80211_connect_params *sme, wlcfg_assoc_info_t *assoc_info)
 {
 	s32 err = BCME_OK;
 
@@ -5972,18 +6166,33 @@ wl_config_assoc_security(struct bcm_cfg80211 *cfg,
 		}
 	}
 #endif /* WL_FILS */
-
-	err = wl_set_set_cipher(dev, sme);
-	if (unlikely(err)) {
-		WL_ERR(("Invalid ciper\n"));
-		goto exit;
+	/* Avoid cipher setting for multi-AKM, cipher combinations for multi-AKM predefined */
+	if (!(sme->crypto.n_akm_suites > 1)) {
+		err = wl_set_set_cipher(dev, sme);
+		if (unlikely(err)) {
+			WL_ERR(("Invalid ciper\n"));
+			goto exit;
+		}
 	}
 
-	err = wl_set_key_mgmt(dev, sme);
+	err = wl_set_key_mgmt(dev, sme, assoc_info);
 	if (unlikely(err)) {
 		WL_ERR(("Invalid key mgmt\n"));
 		goto exit;
 	}
+
+	BCM_REFERENCE(wl_set_passphrase);
+#ifdef WL_SAE
+	sec = wl_read_prof(cfg, dev, WL_PROF_SEC);
+	if ((sec->fw_wpa_auth & WPA3_AUTH_SAE_PSK) ||
+		(assoc_info->seamless_psk == TRUE)) {
+		err = wl_set_passphrase(dev, sme);
+		if (unlikely(err)) {
+			WL_ERR(("Unable to set passphrase\n"));
+			goto exit;
+		}
+	}
+#endif /* WL_SAE */
 
 	err = wl_set_set_sharedkey(dev, sme);
 	if (unlikely(err)) {
@@ -6013,10 +6222,49 @@ wl_config_assoc_ies(struct bcm_cfg80211 *cfg, struct net_device *dev,
 	u32 wpaie_len;
 	s32 err;
 	s32 bssidx = info->bssidx;
+	u8 *p2p_ie = NULL;
+	u16 p2p_ie_len = 0;
+	bcm_tlv_t *ie = NULL;
 
 	/* configure all vendor and extended vendor IEs */
 	wl_cfg80211_set_mgmt_vndr_ies(cfg, ndev_to_cfgdev(dev), bssidx,
 		VNDR_IE_ASSOCREQ_FLAG, sme->ie, sme->ie_len);
+
+	/* supplicant sometimes reuses scan from another interface and triggers p2p_connect
+	 * and that can cause regular scans to be skipped on actual connect interface.
+	 * Because of this, the vendor IEs may not be applied for Probe request that are
+	 * to be sent in the join scan. Invoke API for applying vendor IEs for probe req.
+	 */
+	if (IS_P2P_GC(dev->ieee80211_ptr)) {
+		wl_get_p2p_disc_ies(cfg, dev->ieee80211_ptr, &p2p_ie, &p2p_ie_len);
+		if (!p2p_ie_len && cfg->p2p_wdev) {
+			WL_DBG_MEM(("No IEs present in GC I/F. Fetch from P2P Disc.\n"));
+			wl_get_p2p_disc_ies(cfg, cfg->p2p_wdev, &p2p_ie, &p2p_ie_len);
+		}
+
+		/* If IEs are not found from discovery I/F, look for p2p IE in the assoc req */
+		if (p2p_ie_len == 0) {
+			WL_ERR(("no p2p discovery IEs. p2p_wdev:%p p2p_ie:%p p2p_ie_len:%d\n",
+				cfg->p2p_wdev, p2p_ie, p2p_ie_len));
+			ie = (bcm_tlv_t *)wl_cfgp2p_find_p2pie((const u8 *)sme->ie, sme->ie_len);
+			if (!ie) {
+				WL_ERR(("no p2p IE found in assoc req\n"));
+			} else {
+				p2p_ie = (u8 *)ie;
+				p2p_ie_len = ie->len + BCM_TLV_HDR_SIZE;
+				WL_DBG_MEM(("p2p IE\n"));
+			}
+		}
+
+		/* Apply P2P IEs if found */
+		if (p2p_ie && !wl_cfg80211_set_mgmt_vndr_ies(cfg, ndev_to_cfgdev(dev),
+			bssidx, VNDR_IE_PRBREQ_FLAG,
+			p2p_ie, p2p_ie_len)) {
+			WL_INFORM_MEM(("P2P IE config done for connect\n"));
+		} else {
+			WL_ERR(("P2P IE set failed for GC I/F. p2p_ie_len=%d\n", p2p_ie_len));
+		}
+	}
 
 	/* Find the RSNXE_IE and plumb */
 	if ((err = wl_cfg80211_config_rsnxe_ie(cfg, dev,
@@ -6553,7 +6801,7 @@ wl_cfg80211_connect(struct wiphy *wiphy, struct net_device *dev,
 			goto fail;
 		}
 	} else {
-		err = wl_config_assoc_security(cfg, dev, sme);
+		err = wl_config_assoc_security(cfg, dev, sme, &assoc_info);
 		if (unlikely(err)) {
 			WL_ERR(("config assoc security failed\n"));
 			goto fail;
@@ -6887,10 +7135,11 @@ wl_add_keyext(struct wiphy *wiphy, struct net_device *dev,
 	u8 key_idx, const u8 *mac_addr, struct key_params *params)
 {
 	struct bcm_cfg80211 *cfg = wiphy_priv(wiphy);
-	struct wl_wsec_key key;
+	struct wl_wsec_key key = {0};
 	s32 err = 0;
 	s32 bssidx;
 	s32 mode = wl_get_mode_by_netdev(cfg, dev);
+	uint8 iov_buf[WLC_IOCTL_SMLEN] = {0};
 
 	WL_ERR(("key index (%d)\n", key_idx));
 	if ((bssidx = wl_get_bssidx_by_wdev(cfg, dev->ieee80211_ptr)) < 0) {
@@ -6909,15 +7158,17 @@ wl_add_keyext(struct wiphy *wiphy, struct net_device *dev,
 		/* key delete */
 		swap_key_from_BE(&key);
 		err = wldev_iovar_setbuf_bsscfg(dev, "wsec_key", &key, sizeof(key),
-			cfg->ioctl_buf, WLC_IOCTL_MAXLEN, bssidx, &cfg->ioctl_buf_sync);
+			iov_buf, WLC_IOCTL_SMLEN, bssidx, NULL);
 		if (unlikely(err)) {
 			WL_ERR(("key delete error (%d)\n", err));
-			return err;
+			err = -EINVAL;
+			goto exit;
 		}
 	} else {
 		if (key.len > sizeof(key.data)) {
 			WL_ERR(("Invalid key length (%d)\n", key.len));
-			return -EINVAL;
+			err = -EINVAL;
+			goto exit;
 		}
 		WL_DBG(("Setting the key index %d\n", key.index));
 		memcpy(key.data, params->key, key.len);
@@ -6928,6 +7179,7 @@ wl_add_keyext(struct wiphy *wiphy, struct net_device *dev,
 			memcpy(keybuf, &key.data[24], sizeof(keybuf));
 			memcpy(&key.data[24], &key.data[16], sizeof(keybuf));
 			memcpy(&key.data[16], keybuf, sizeof(keybuf));
+			bzero(keybuf, sizeof(keybuf));
 		}
 
 		/* if IW_ENCODE_EXT_RX_SEQ_VALID set */
@@ -6943,8 +7195,8 @@ wl_add_keyext(struct wiphy *wiphy, struct net_device *dev,
 		key.algo = wl_rsn_cipher_wsec_key_algo_lookup(params->cipher);
 		if (key.algo == CRYPTO_ALGO_OFF) { //not found.
 			WL_ERR(("Invalid cipher (0x%x)\n", params->cipher));
-			bzero(&key, sizeof(key));
-			return -EINVAL;
+			err = -EINVAL;
+			goto exit;
 		}
 		swap_key_from_BE(&key);
 #if defined(BCMDONGLEHOST) && !defined(CUSTOMER_HW4)
@@ -6952,15 +7204,19 @@ wl_add_keyext(struct wiphy *wiphy, struct net_device *dev,
 		dhd_wait_pend8021x(dev);
 #endif /* BCMDONGLEHOST && !CUSTOMER_HW4 */
 		err = wldev_iovar_setbuf_bsscfg(dev, "wsec_key", &key, sizeof(key),
-			cfg->ioctl_buf, WLC_IOCTL_MAXLEN, bssidx, &cfg->ioctl_buf_sync);
+			iov_buf, WLC_IOCTL_SMLEN, bssidx, NULL);
 		if (unlikely(err)) {
 			WL_ERR(("WLC_SET_KEY error (%d)\n", err));
-			bzero(&key, sizeof(key));
-			return err;
+			err = -EINVAL;
+			goto exit;
 		}
 		WL_INFORM_MEM(("[%s] wsec key set\n", dev->name));
 	}
+exit:
+	/* clear buffers that held the keys */
 	bzero(&key, sizeof(key));
+	bzero(iov_buf, sizeof(iov_buf));
+
 	return err;
 }
 
@@ -7065,7 +7321,7 @@ wl_cfg80211_add_key(struct wiphy *wiphy, struct net_device *dev,
 	u8 key_idx, bool pairwise, const u8 *mac_addr,
 	struct key_params *params)
 {
-	struct wl_wsec_key key;
+	struct wl_wsec_key key = {0};
 	s32 val = 0;
 	s32 wsec = 0;
 	s32 err = 0;
@@ -7073,11 +7329,12 @@ wl_cfg80211_add_key(struct wiphy *wiphy, struct net_device *dev,
 	s32 bssidx = 0;
 	struct bcm_cfg80211 *cfg = wiphy_priv(wiphy);
 	s32 mode = wl_get_mode_by_netdev(cfg, dev);
+	uint8 iov_buf[WLC_IOCTL_SMLEN] = {0};
 #ifdef WL_GCMP
 	uint32 algos = 0, mask = 0;
 #endif /* WL_GCMP */
 #if defined(WLAN_CIPHER_SUITE_PMK)
-	wsec_pmk_t pmk;
+	wsec_pmk_t pmk = {0};
 	struct wl_security *sec;
 #endif /* defined(WLAN_CIPHER_SUITE_PMK) */
 #ifdef BCMDONGLEHOST
@@ -7122,7 +7379,8 @@ wl_cfg80211_add_key(struct wiphy *wiphy, struct net_device *dev,
 
 	if (unlikely(key.len > sizeof(key.data))) {
 		WL_ERR(("Too long key length (%u)\n", key.len));
-		return -EINVAL;
+		err = -EINVAL;
+		goto exit;
 	}
 	memcpy(key.data, params->key, key.len);
 
@@ -7140,20 +7398,23 @@ wl_cfg80211_add_key(struct wiphy *wiphy, struct net_device *dev,
 #endif /* defined(WLAN_CIPHER_SUITE_PMK) */
 			1 ) {
 			WL_ERR(("Invalid cipher (0x%x), key.len = %d\n", params->cipher, key.len));
-			return -EINVAL;
+			err = -EINVAL;
+			goto exit;
 		}
 	}
 	switch (params->cipher) {
 	case WLAN_CIPHER_SUITE_TKIP:
 		if (params->key_len != TKIP_KEY_SIZE) {
 			WL_ERR(("wrong TKIP Key length:%d", params->key_len));
-			return -EINVAL;
+			err = -EINVAL;
+			goto exit;
 		}
 		/* wpa_supplicant switches the third and fourth quarters of the TKIP key */
 		if (mode == WL_MODE_BSS) {
 			bcopy(&key.data[24], keybuf, sizeof(keybuf));
 			bcopy(&key.data[16], &key.data[24], sizeof(keybuf));
 			bcopy(keybuf, &key.data[16], sizeof(keybuf));
+			bzero(keybuf, sizeof(keybuf));
 		}
 		WL_DBG(("WLAN_CIPHER_SUITE_TKIP\n"));
 		break;
@@ -7169,8 +7430,9 @@ wl_cfg80211_add_key(struct wiphy *wiphy, struct net_device *dev,
 		}
 
 		if (params->key_len > sizeof(pmk.key)) {
-			WL_ERR(("Worng PMK key length:%d", params->key_len));
-			return -EINVAL;
+			WL_ERR(("Wrong PMK key length:%d", params->key_len));
+			err = -EINVAL;
+			goto exit;
 		}
 		bzero(&pmk, sizeof(pmk));
 		bcopy(params->key, &pmk.key, params->key_len);
@@ -7180,23 +7442,31 @@ wl_cfg80211_add_key(struct wiphy *wiphy, struct net_device *dev,
 		if ((sec->wpa_auth == WLAN_AKM_SUITE_8021X) ||
 			(sec->wpa_auth == WL_AKM_SUITE_SHA256_1X)) {
 			err = wldev_iovar_setbuf_bsscfg(dev, "okc_info_pmk", pmk.key, pmk.key_len,
-				cfg->ioctl_buf, WLC_IOCTL_SMLEN, bssidx, &cfg->ioctl_buf_sync);
+				iov_buf, WLC_IOCTL_SMLEN, bssidx, NULL);
 			if (err) {
 				/* could fail in case that 'okc' is not supported */
-				WL_INFORM_MEM(("okc_info_pmk failed, err=%d (ignore)\n", err));
+				if (err == BCME_UNSUPPORTED) {
+					WL_DBG_MEM(("okc_info_pmk not supported. Ignore.\n"));
+				} else {
+					WL_INFORM_MEM(("okc_info_pmk failed, err=%d (ignore)\n", err));
+				}
+				/* OKC failure is not fatal */
+				err = BCME_OK;
 			}
 		}
 
 		err = wldev_ioctl_set(dev, WLC_SET_WSEC_PMK, &pmk, sizeof(pmk));
 		if (err) {
 			WL_ERR(("pmk failed, err=%d (ignore)\n", err));
-			bzero(&pmk, sizeof(pmk));
-			bzero(&key, sizeof(key));
-			return err;
+			/* PMK failure is not fatal, the connection could still go through
+			 * by handling EAPOL at supplicant level. so print error reason and
+			 * make an attempt to proceed.
+			 */
+			err = BCME_OK;
+			goto exit;
 		} else {
 			WL_DBG(("pmk set. flags:0x%x\n", pmk.flags));
 		}
-		bzero(&pmk, sizeof(pmk));
 		/* Clear key length to delete key */
 		key.len = 0;
 		break;
@@ -7234,15 +7504,34 @@ wl_cfg80211_add_key(struct wiphy *wiphy, struct net_device *dev,
 		WL_DBG(("Buffering WEP Keys \n"));
 		memcpy(&cfg->wep_key, &key, sizeof(struct wl_wsec_key));
 	}
-	err = wldev_iovar_setbuf_bsscfg(dev, "wsec_key", &key, sizeof(key), cfg->ioctl_buf,
-		WLC_IOCTL_MAXLEN, bssidx, &cfg->ioctl_buf_sync);
-	bzero(&key, sizeof(key));
+
+	if (params->seq && params->seq_len == 6) {
+		/* rx iv */
+		const u8 *ivptr;
+		ivptr = (const u8 *) params->seq;
+		key.rxiv.hi = (ivptr[5] << 24) | (ivptr[4] << 16) |
+			(ivptr[3] << 8) | ivptr[2];
+		key.rxiv.lo = (ivptr[1] << 8) | ivptr[0];
+		key.iv_initialized = true;
+	}
+	err = wldev_iovar_setbuf_bsscfg(dev, "wsec_key", &key, sizeof(key), iov_buf,
+		WLC_IOCTL_SMLEN, bssidx, NULL);
 	if (unlikely(err)) {
 		WL_ERR(("WLC_SET_KEY error (%d)\n", err));
-		return err;
 	}
 
 exit:
+	/* clear buffer used for setting pmk/keys */
+	bzero(&key, sizeof(key));
+	bzero(iov_buf, sizeof(iov_buf));
+	bzero(&pmk, sizeof(pmk));
+
+	if (err) {
+		WL_ERR(("add_key failed. err:%d key_idx:%d cipher:0x%x\n",
+				err, key_idx, params->cipher));
+		return err;
+	}
+
 	err = wldev_iovar_getint_bsscfg(dev, "wsec", &wsec, bssidx);
 	if (unlikely(err)) {
 		WL_ERR(("get wsec error (%d)\n", err));
@@ -7267,13 +7556,14 @@ static s32
 wl_cfg80211_del_key(struct wiphy *wiphy, struct net_device *dev,
 	u8 key_idx, bool pairwise, const u8 *mac_addr)
 {
-	struct wl_wsec_key key;
+	struct wl_wsec_key key = {0};
 	struct bcm_cfg80211 *cfg = wiphy_priv(wiphy);
 	s32 err = 0;
 	s32 bssidx;
 #ifdef BCMDONGLEHOST
 	dhd_pub_t *dhdp = (dhd_pub_t *)(cfg->pub);
 #endif /* BCMDONGLEHOST */
+	uint8 iov_buf[WLC_IOCTL_SMLEN] = {0};
 
 #if defined (BCMDONGLEHOST)
 	if (dhd_query_bus_erros(dhdp)) {
@@ -7308,8 +7598,10 @@ wl_cfg80211_del_key(struct wiphy *wiphy, struct net_device *dev,
 	WL_DBG(("key index (%d)\n", key_idx));
 	/* Set the new key/index */
 	swap_key_from_BE(&key);
-	err = wldev_iovar_setbuf_bsscfg(dev, "wsec_key", &key, sizeof(key), cfg->ioctl_buf,
-		WLC_IOCTL_MAXLEN, bssidx, &cfg->ioctl_buf_sync);
+	err = wldev_iovar_setbuf_bsscfg(dev, "wsec_key", &key, sizeof(key), iov_buf,
+		WLC_IOCTL_SMLEN, bssidx, NULL);
+	bzero(iov_buf, sizeof(iov_buf));
+	bzero(&key, sizeof(key));
 	if (unlikely(err)) {
 		if (err == -EINVAL) {
 			if (key.index >= DOT11_MAX_DEFAULT_KEYS) {
@@ -7319,7 +7611,6 @@ wl_cfg80211_del_key(struct wiphy *wiphy, struct net_device *dev,
 		} else {
 			WL_ERR(("WLC_SET_KEY error (%d)\n", err));
 		}
-		return err;
 	}
 	return err;
 }
@@ -7331,7 +7622,7 @@ wl_cfg80211_get_key(struct wiphy *wiphy, struct net_device *dev,
 	void (*callback) (void *cookie, struct key_params * params))
 {
 	struct key_params params;
-	struct wl_wsec_key key;
+	struct wl_wsec_key key = {0};
 	struct bcm_cfg80211 *cfg = wiphy_priv(wiphy);
 	struct wl_security *sec;
 	s32 wsec;
@@ -8246,11 +8537,15 @@ wl_cfg80211_set_power_mgmt(struct wiphy *wiphy, struct net_device *dev,
 		return err;
 	}
 
-	/* Don't auto restore PM mode if WL_LAENCY_MODE defined */
-#ifndef WL_LATENCY_MODE
-	/* Enlarge pm_enable_work */
-	wl_add_remove_pm_enable_work(cfg, WL_PM_WORKQ_LONG);
-#endif /* !WL_LATENCY_MODE */
+	mutex_lock(&cfg->pm_sync);
+	/* Remove the workqueue from enabling back PM when
+	 * PM is explicitly disabled by the power mgmt API
+	 */
+	cancel_delayed_work(&cfg->pm_enable_work);
+#if defined(BCMDONGLEHOST) && defined(OEM_ANDROID)
+	DHD_PM_WAKE_UNLOCK(cfg->pub);
+#endif /* BCMDONGLEHOST && OEM_ANDROID */
+	mutex_unlock(&cfg->pm_sync);
 
 	pm = enabled ? PM_FAST : PM_OFF;
 	if (_net_info->pm_block) {
@@ -8954,6 +9249,7 @@ wl_cfg80211_del_pmksa(struct wiphy *wiphy, struct net_device *dev,
 #endif /* WL_FILS */
 	}
 	if ((npmkids > 0) && (i < npmkids)) {
+		bzero(&cfg->pmk_list->pmkids.pmkid[i], sizeof(pmkid_v3_t));
 		for (; i < (npmkids - 1); i++) {
 			(void)memcpy_s(&cfg->pmk_list->pmkids.pmkid[i],
 				sizeof(pmkid_v3_t),
@@ -10811,6 +11107,110 @@ wl_config_autocountry(struct bcm_cfg80211 *cfg,
 }
 #endif /* WL_AUTO_COUNTRY */
 
+static void wl_copy_regd(struct ieee80211_regdomain *regd_copy,
+		const struct ieee80211_regdomain *regd_orig)
+{
+	int i;
+
+	memcpy_s(regd_copy, sizeof(struct ieee80211_regdomain),
+		regd_orig, sizeof(struct ieee80211_regdomain));
+	for (i = 0; i < regd_orig->n_reg_rules; i++) {
+		memcpy_s(&regd_copy->reg_rules[i], sizeof(struct ieee80211_reg_rule),
+			&regd_orig->reg_rules[i], sizeof(struct ieee80211_reg_rule));
+	}
+
+}
+
+#if defined(CUSTOMER_HW6) || defined(WIPHY_DYNAMIC_UPDATE)
+static void
+wl_check_brcm_specifc_country_code(char *country_code)
+{
+	/* If a country code is Brcm specific change the domain to world domain */
+	if (!strcmp("AA", country_code) ||	/* AA */
+		!strcmp("ZZ", country_code) ||	/* ZZ */
+		country_code[0] == 'X' ||		/* XA - XZ */
+		(country_code[0] == 'Q' &&		/* QM - QZ */
+		(country_code[1] >= 'M' && country_code[1] <= 'Z'))) {
+			country_code[0] = '0';
+			country_code[1] = '0';
+	}
+}
+
+static s32
+wl_cfg80211_update_self_regd(struct bcm_cfg80211 *cfg, char *ccode)
+{
+	s32 err = BCME_OK;
+	struct wiphy *wiphy = bcmcfg_to_wiphy(cfg);
+	struct net_device *dev = bcmcfg_to_prmry_ndev(cfg);
+	int regd_len = 0;
+	struct ieee80211_regdomain *regd_copy = NULL;
+	s32 clm_flags = WLC_BAND_5G;
+
+	wl_check_brcm_specifc_country_code(ccode);
+
+	WL_DBG(("Updating new country %s\n", ccode));
+
+	if (!IS_REGDOM_SELF_MANAGED(wiphy)) {
+		err = regulatory_hint(wiphy, ccode);
+		if (err) {
+			WL_ERR(("%s: update country change to upper layers failed\n", __FUNCTION__));
+		}
+	}
+	else {
+
+		regd_len = sizeof(struct ieee80211_regdomain) +
+			(global_regd_copy->n_reg_rules * sizeof(struct ieee80211_reg_rule));
+		regd_copy = kzalloc(regd_len, GFP_ATOMIC);
+
+		if (!regd_copy) {
+			return BCME_NOMEM;
+		}
+		wl_copy_regd(regd_copy, global_regd_copy);
+
+		/* Set country code for REGDOM_SELF_MANAGED  */
+		regd_copy->alpha2[0] = ccode[0];
+		regd_copy->alpha2[1] = ccode[1];
+		err = wldev_iovar_getint(dev, "clm_flags", &clm_flags);
+		if (unlikely(err)) {
+			WL_ERR(("error reading clm_flags(%d)\n", err));
+		} else {
+			WL_ERR(("clm_flags(%d)\n", clm_flags));
+			if (memcmp(regd_copy->alpha2, "JP", 2) == 0) {
+				regd_copy->dfs_region = NL80211_DFS_JP;
+			} else if (clm_flags & WL_CLM_DFS_TPC) {
+				if(clm_flags & WL_CLM_RADAR_TYPE_EU) {
+					regd_copy->dfs_region = NL80211_DFS_ETSI;
+				} else {
+					regd_copy->dfs_region = NL80211_DFS_FCC;
+				}
+			} else {
+				regd_copy->dfs_region = NL80211_DFS_UNSET;
+			}
+		}
+		if (wiphy) {
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(4, 0, 0))
+			if (rtnl_is_locked()) {
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 12, 0))
+				wiphy_lock(wiphy);
+				regulatory_set_wiphy_regd_sync(wiphy, regd_copy);
+				wiphy_unlock(wiphy);
+#else
+				regulatory_set_wiphy_regd_sync_rtnl(wiphy, regd_copy);
+#endif /* LINUX_VERSION >= 5.12.0 */
+			} else {
+				regulatory_set_wiphy_regd(wiphy, regd_copy);
+			}
+#else
+			/* for 3.10 */
+			wiphy_apply_custom_regulatory(wiphy, regd_copy);
+#endif /* LINUX_VERSION >= 4.0.0 */
+		}
+		kfree(regd_copy);
+	}
+	return err;
+}
+#endif /* defined(CUSTOMER_HW6) || defined(WIPHY_DYNAMIC_UPDATE) */
+
 s32
 wl_cfg80211_set_country_code(struct net_device *net, char *country_code,
 	bool notify, bool user_enforced, int revinfo)
@@ -10869,9 +11269,7 @@ wl_cfg80211_set_country_code(struct net_device *net, char *country_code,
 	 * can refresh the channel
 	 * list
 	 */
-	if (!IS_REGDOM_SELF_MANAGED(wiphy)) {
-		regulatory_hint(wiphy, country_code);
-	}
+	ret = wl_cfg80211_update_self_regd(cfg, country_code);
 
 exit:
 	return ret;
@@ -10955,20 +11353,6 @@ int wl_features_set(u8 *array, uint8 len, u32 ftidx)
 	ft_byte = &array[ftidx / 8u];
 	*ft_byte |= BIT(ftidx % 8u);
 	return BCME_OK;
-}
-
-static void wl_copy_regd(struct ieee80211_regdomain *regd_copy,
-		const struct ieee80211_regdomain *regd_orig)
-{
-	int i;
-
-	memcpy_s(regd_copy, sizeof(struct ieee80211_regdomain),
-		regd_orig, sizeof(struct ieee80211_regdomain));
-	for (i = 0; i < regd_orig->n_reg_rules; i++) {
-		memcpy_s(&regd_copy->reg_rules[i], sizeof(struct ieee80211_reg_rule),
-			&regd_orig->reg_rules[i], sizeof(struct ieee80211_reg_rule));
-	}
-
 }
 
 static
@@ -11512,9 +11896,14 @@ wl_bss_handle_sae_auth_v1(struct bcm_cfg80211 *cfg, struct net_device *ndev,
 {
 	int err = BCME_OK;
 	wl_auth_event_t *auth_data;
-	wl_sae_key_info_t sae_key;
+	wl_sae_key_info_t sae_key = {0};
 	uint16 tlv_buf_len;
+
 	auth_data = (wl_auth_event_t *)data;
+	if (!auth_data) {
+		WL_ERR(("Invalid param"));
+		return BCME_ERROR;
+	}
 
 	tlv_buf_len = auth_data->length - WL_AUTH_EVENT_FIXED_LEN_V1;
 
@@ -11540,6 +11929,7 @@ wl_bss_handle_sae_auth_v1(struct bcm_cfg80211 *cfg, struct net_device *ndev,
 		WL_ERR(("Failed to event sae key info\n"));
 	}
 done:
+	bzero(&sae_key, sizeof(sae_key));
 	return err;
 }
 
@@ -11549,7 +11939,7 @@ wl_bss_handle_sae_auth_v2(struct bcm_cfg80211 *cfg, struct net_device *ndev,
 {
 	int err = BCME_OK;
 	wl_auth_event_t *auth_data;
-	wl_sae_key_info_t sae_key;
+	wl_sae_key_info_t sae_key = {0};
 	uint16 tlv_buf_len;
 	uint8 ssid[DOT11_MAX_SSID_LEN];
 	const uint8 *tmp_buf;
@@ -11559,6 +11949,10 @@ wl_bss_handle_sae_auth_v2(struct bcm_cfg80211 *cfg, struct net_device *ndev,
 	pmkid_v3_t *t_pmkid = NULL;
 
 	auth_data = (wl_auth_event_t *)data;
+	if (!auth_data) {
+		WL_ERR(("Invalid param"));
+		return BCME_ERROR;
+	}
 
 	tlv_buf_len = auth_data->length - WL_AUTH_EVENT_FIXED_LEN_V2;
 
@@ -11583,7 +11977,7 @@ wl_bss_handle_sae_auth_v2(struct bcm_cfg80211 *cfg, struct net_device *ndev,
 	tmp_buf = bcm_get_data_from_xtlv_buf(auth_data->xtlvs, tlv_buf_len,
 		WL_AUTH_PMKID_TYPE_TLV_ID, &type_len, BCM_XTLV_OPTION_ALIGN32);
 
-	memcpy(&type, tmp_buf, MIN(type_len, sizeof(type)));
+	memcpy_s(&type, sizeof(type), tmp_buf, MIN(type_len, sizeof(type)));
 	if (type == WL_AUTH_PMKID_TYPE_SSID) {
 		int idx;
 		int idx2;
@@ -11620,17 +12014,35 @@ wl_bss_handle_sae_auth_v2(struct bcm_cfg80211 *cfg, struct net_device *ndev,
 			return BCME_NOTFOUND;
 		}
 		bzero(t_pmkid, sizeof(pmkid_v3_t));
-		memcpy(&t_pmkid->bssid, event->addr.octet, 6);
+		memcpy_s(&t_pmkid->bssid, sizeof(t_pmkid->bssid), event->addr.octet,
+			ETHER_ADDR_LEN);
+
+		if (ssid_len > (uint8)sizeof(t_pmkid->ssid)) {
+			WL_ERR(("insufficient ssid buffer\n"));
+			err = BCME_BUFTOOSHORT;
+			goto done;
+		}
 		t_pmkid->ssid_len = ssid_len;
 		err = memcpy_s(t_pmkid->ssid, sizeof(t_pmkid->ssid), ssid, ssid_len);
 		if (err != BCME_OK) {
 			goto done;
 		}
 		/* COPY but not used */
-		t_pmkid->pmkid_len = sae_key.pmkid_len;
-		memcpy(t_pmkid->pmkid, sae_key.pmkid, sae_key.pmkid_len);
+		if (sae_key.pmkid_len > (uint16)sizeof(t_pmkid->pmkid)) {
+			WL_ERR(("insufficient pmkid buffer\n"));
+			err = BCME_BUFTOOSHORT;
+			goto done;
+		}
+		t_pmkid->pmkid_len = MIN(sizeof(t_pmkid->pmkid), sae_key.pmkid_len);
+		memcpy_s(t_pmkid->pmkid, sizeof(t_pmkid->pmkid), sae_key.pmkid, sae_key.pmkid_len);
+
+		if (sae_key.pmk_len > (uint16)sizeof(t_pmkid->pmk)) {
+			WL_ERR(("insufficient pmk buffer\n"));
+			err = BCME_BUFTOOSHORT;
+			goto done;
+		}
 		t_pmkid->pmk_len = sae_key.pmk_len;
-		memcpy(t_pmkid->pmk, sae_key.pmk, sae_key.pmk_len);
+		memcpy_s(t_pmkid->pmk, sizeof(t_pmkid->pmk), sae_key.pmk, sae_key.pmk_len);
 	}
 
 	err = wl_cfg80211_event_sae_key(cfg, ndev, &sae_key);
@@ -11638,6 +12050,7 @@ wl_bss_handle_sae_auth_v2(struct bcm_cfg80211 *cfg, struct net_device *ndev,
 		WL_ERR(("Failed to event sae key info\n"));
 	}
 done:
+	bzero(&sae_key, sizeof(sae_key));
 	return err;
 }
 
@@ -12312,7 +12725,7 @@ wl_cfg80211_handle_deauth_ind(struct bcm_cfg80211 *cfg, wl_assoc_status_t *as)
 	struct net_device *ndev = as->ndev;
 	const wl_event_msg_t *e = as->event_msg;
 	uint8 bssid[ETHER_ADDR_LEN];
-	struct cfg80211_pmksa pmksa;
+	struct cfg80211_pmksa pmksa = {0};
 	s32 val = 0;
 	struct wlc_ssid *curssid;
 	pmkid_list_v3_t *spmk_list = &cfg->spmk_info_list->pmkids;
@@ -12356,6 +12769,7 @@ wl_cfg80211_handle_deauth_ind(struct bcm_cfg80211 *cfg, wl_assoc_status_t *as)
 		if (!bFound) {
 			goto done;
 		}
+		bzero(&spmk_list->pmkid[idx], sizeof(pmkid_v3_t));
 		for (; idx < spmk_list->count - 1; idx++) {
 			memcpy_s(&spmk_list->pmkid[idx], sizeof(pmkid_v3_t),
 				&spmk_list->pmkid[idx + 1], sizeof(pmkid_v3_t));
@@ -12364,6 +12778,7 @@ wl_cfg80211_handle_deauth_ind(struct bcm_cfg80211 *cfg, wl_assoc_status_t *as)
 		spmk_list->count--;
 	}
 done:
+	bzero(&pmksa, sizeof(pmksa));
 #endif /* WL_SAE */
 	return err;
 }
@@ -12591,6 +13006,8 @@ wl_post_linkdown_ops(struct bcm_cfg80211 *cfg,
 
 #ifdef WBTEXT
 	wl_cfg80211_wbtext_reset_conf(cfg, as->ndev);
+#else
+	wl_cfg80211_join_pref_reset_conf(cfg, as->ndev);
 #endif /* WBTEXT */
 
 #ifdef P2PLISTEN_AP_SAMECHN
@@ -12606,6 +13023,10 @@ wl_post_linkdown_ops(struct bcm_cfg80211 *cfg,
 		wl_cfgnan_get_stats(cfg);
 	}
 #endif /* WL_NAN */
+#ifdef P2P_MCHAN_TUNING
+	wl_cfg80211_increase_p2p_bw(bcmcfg_to_prmry_ndev(cfg),
+		str_mchanbw_def, strlen(str_mchanbw_def));
+#endif /* P2P_MCHAN_TUNING */
 
 	return ret;
 }
@@ -12740,6 +13161,23 @@ wl_cfg80211_wbtext_reset_conf(struct bcm_cfg80211 *cfg, struct net_device *ndev)
 		WL_ERR(("wbtext not applicable\n"));
 	}
 #endif /* BCMDONGLEHOST */
+}
+#else
+static void
+wl_cfg80211_join_pref_reset_conf(struct bcm_cfg80211 *cfg, struct net_device *ndev)
+{
+	s32 err;
+
+	/* when STA was disconnected, clear join pref */
+	if (ndev->ieee80211_ptr->iftype == NL80211_IFTYPE_STATION) {
+		char smbuf[WLC_IOCTL_SMLEN];
+
+		WL_INFORM_MEM(("Multi-AKM: clean join pref\n"));
+		if ((err = wldev_iovar_setbuf(ndev, "join_pref",
+			NULL, 0, smbuf, sizeof(smbuf), NULL)) != BCME_OK) {
+			WL_ERR(("Failed to clear join pref = %d\n", err));
+		}
+	}
 }
 #endif /* WBTEXT */
 
@@ -13149,6 +13587,10 @@ wl_notify_connect_status_sta(struct bcm_cfg80211 *cfg,
 		 */
 		WL_INFORM_MEM(("Connected, event_type=%d, status=%d, start_roam_addr=%pM, e->addr=%pM\n",
 			event_type, ntoh32(e->status), (u8*)&cfg->start_roam_addr, &e->addr));
+#ifdef P2P_MCHAN_TUNING
+		wl_cfg80211_increase_p2p_bw(bcmcfg_to_prmry_ndev(cfg),
+			str_mchanbw_def, strlen(str_mchanbw_def));
+#endif /* P2P_MCHAN_TUNING */
 		if (event_type == WLC_E_AUTH) {
 			if (ntoh32(e->status) == WLC_E_STATUS_SUCCESS) {
 				bcopy(&e->addr, (u8*)&cfg->start_roam_addr, ETHER_ADDR_LEN);
@@ -15014,91 +15456,6 @@ exit:
 }
 
 #if defined(CUSTOMER_HW6) || defined(WIPHY_DYNAMIC_UPDATE)
-static void
-wl_check_brcm_specifc_country_code(char *country_code)
-{
-	/* If a country code is Brcm specific change the domain to world domain */
-	if (!strcmp("AA", country_code) ||	/* AA */
-		!strcmp("ZZ", country_code) ||	/* ZZ */
-		country_code[0] == 'X' ||		/* XA - XZ */
-		(country_code[0] == 'Q' &&		/* QM - QZ */
-		(country_code[1] >= 'M' && country_code[1] <= 'Z'))) {
-			country_code[0] = '0';
-			country_code[1] = '0';
-	}
-}
-
-static s32
-wl_cfg80211_update_self_regd(struct bcm_cfg80211 *cfg, char *ccode)
-{
-	s32 err = BCME_OK;
-	struct wiphy *wiphy = bcmcfg_to_wiphy(cfg);
-	struct net_device *dev = bcmcfg_to_prmry_ndev(cfg);
-	int regd_len = 0;
-	struct ieee80211_regdomain *regd_copy = NULL;
-	s32 clm_flags = 0;
-#if (LINUX_VERSION_CODE < KERNEL_VERSION(5, 12, 0))
-	int need_rtnl_lock = 0;
-#endif /* LINUX_VERSION_CODE < KERNEL_VERSION(5, 12, 0) */
-
-	wl_check_brcm_specifc_country_code(ccode);
-
-	WL_DBG(("Updating new country %s\n", ccode));
-
-	if (!IS_REGDOM_SELF_MANAGED(wiphy)) {
-		err = regulatory_hint(wiphy, ccode);
-		if (err) {
-			WL_ERR(("%s: update country change to upper layers failed\n", __FUNCTION__));
-		}
-	}
-	else {
-
-		regd_len = sizeof(struct ieee80211_regdomain) +
-			(global_regd_copy->n_reg_rules * sizeof(struct ieee80211_reg_rule));
-		regd_copy = kzalloc(regd_len, GFP_ATOMIC);
-
-		if (!regd_copy) {
-			return BCME_NOMEM;
-		}
-		wl_copy_regd(regd_copy, global_regd_copy);
-
-		/* Set country code for REGDOM_SELF_MANAGED  */
-		regd_copy->alpha2[0] = ccode[0];
-		regd_copy->alpha2[1] = ccode[1];
-		err = wldev_iovar_getint(dev, "clm_flags", &clm_flags);
-		if (unlikely(err)) {
-			WL_ERR(("error reading clm_flags(%d)\n", err));
-		} else {
-			WL_ERR(("clm_flags(%d)\n", clm_flags));
-			if (memcmp(regd_copy->alpha2, "JP", 2) == 0) {
-				regd_copy->dfs_region = NL80211_DFS_JP;
-			} else if (clm_flags & WL_CLM_DFS_TPC) {
-				if(clm_flags & WL_CLM_RADAR_TYPE_EU) {
-					regd_copy->dfs_region = NL80211_DFS_ETSI;
-				} else {
-					regd_copy->dfs_region = NL80211_DFS_FCC;
-				}
-			} else {
-				regd_copy->dfs_region = NL80211_DFS_UNSET;
-			}
-		}
-		if (wiphy) {
-#if (LINUX_VERSION_CODE < KERNEL_VERSION(5, 12, 0))
-			need_rtnl_lock = !rtnl_is_locked();
-			if (need_rtnl_lock)
-				rtnl_lock();
-			regulatory_set_wiphy_regd_sync_rtnl(wiphy, regd_copy);
-			if (need_rtnl_lock)
-				rtnl_unlock();
-#else
-			regulatory_set_wiphy_regd_sync(wiphy, regd_copy);
-#endif /* LINUX_VERSION < VERSION(5, 12, 0) */
-		}
-		kfree(regd_copy);
-	}
-	return err;
-}
-
 static s32
 wl_cfg80211_ccode_evt_handler(struct bcm_cfg80211 *cfg, bcm_struct_cfgdev *cfgdev,
 	const wl_event_msg_t *event, void *data)
@@ -16389,6 +16746,7 @@ s32 wl_cfg80211_attach(struct net_device *ndev, void *context)
 #endif /* DHCP_SCAN_SUPPRESS */
 
 	INIT_DELAYED_WORK(&cfg->pm_enable_work, wl_cfg80211_work_handler);
+	INIT_DELAYED_WORK(&cfg->recovery_work, wl_cfg80211_recovery_handler);
 	INIT_DELAYED_WORK(&cfg->loc.work, wl_cfgscan_listen_complete_work);
 	INIT_DELAYED_WORK(&cfg->ap_work, wl_cfg80211_ap_timeout_work);
 	mutex_init(&cfg->pm_sync);
@@ -18050,6 +18408,8 @@ static s32 __wl_cfg80211_down(struct bcm_cfg80211 *cfg)
 	if (delayed_work_pending(&cfg->ap_work)) {
 		cancel_delayed_work_sync(&cfg->ap_work);
 	}
+
+	cancel_delayed_work_sync(&cfg->recovery_work);
 
 	if (cfg->p2p_supported) {
 		wl_clr_p2p_status(cfg, GO_NEG_PHASE);
@@ -20189,7 +20549,7 @@ wl_vndr_ies_add_vendor_oui_list(struct bcm_cfg80211 *cfg,
 	wl_vndr_oui_entry_t *oui_entry = NULL;
 	unsigned long flags;
 
-	oui_entry = kmalloc(sizeof(*oui_entry), GFP_KERNEL);
+	oui_entry = kvmalloc(sizeof(*oui_entry), GFP_KERNEL);
 	if (oui_entry == NULL) {
 		WL_ERR(("alloc failed\n"));
 		return FALSE;
@@ -20218,7 +20578,7 @@ wl_vndr_ies_clear_vendor_oui_list(struct bcm_cfg80211 *cfg)
 		GCC_DIAGNOSTIC_POP();
 		if (oui_entry) {
 			list_del(&oui_entry->list);
-			kfree(oui_entry);
+			kvfree(oui_entry);
 		}
 	}
 	WL_CFG_VNDR_OUI_SYNC_UNLOCK(&cfg->vndr_oui_sync, flags);
@@ -20460,6 +20820,27 @@ wl_print_fw_ie_data(struct bcm_cfg80211 *cfg, struct net_device *ndev, s32 bssid
 
 #define WL_VNDR_IE_MAXLEN 2048
 static s8 g_mgmt_ie_buf[WL_VNDR_IE_MAXLEN];
+static int
+wl_get_p2p_disc_ies(struct bcm_cfg80211 *cfg, struct wireless_dev *wdev,
+	u8 **p2p_ie, u16 *p2p_ie_len)
+{
+	wl_bss_vndr_ies_t *ies = NULL;
+	struct net_info *netinfo;
+
+	netinfo = wl_get_netinfo_by_wdev(cfg, wdev);
+	if (!netinfo) {
+		WL_ERR(("net_info ptr is NULL \n"));
+		return -EINVAL;
+	}
+
+	ies = &netinfo->bss.ies;
+	*p2p_ie = ies->probe_req_ie;
+	*p2p_ie_len = ies->probe_req_ie_len;
+	WL_DBG(("probe_req_len:%d bssidx:%d\n", ies->probe_req_ie_len, netinfo->bssidx));
+
+	return BCME_OK;
+}
+
 int
 wl_cfg80211_set_mgmt_vndr_ies(struct bcm_cfg80211 *cfg, bcm_struct_cfgdev *cfgdev,
 	s32 bssidx, s32 pktflag, const u8 *vndr_ie, u32 vndr_ie_len)
@@ -20736,7 +21117,7 @@ wl_cfg80211_set_rekey_data(struct wiphy *wiphy, struct net_device *dev,
 {
 	struct bcm_cfg80211 *cfg = wiphy_priv(wiphy);
 	s32 err = 0;
-	gtk_keyinfo_t keyinfo;
+	gtk_keyinfo_t keyinfo = {0};
 
 	WL_DBG(("Enter\n"));
 	if (data == NULL || cfg->p2p_net == dev) {
@@ -20767,7 +21148,7 @@ static int wl_cfg80211_set_pmk(struct wiphy *wiphy, struct net_device *dev,
 	const struct cfg80211_pmk_conf *conf)
 {
 	int ret = 0;
-	wsec_pmk_t pmk;
+	wsec_pmk_t pmk = {0};
 	struct bcm_cfg80211 *cfg = wiphy_priv(wiphy);
 	struct wl_security *sec;
 	s32 bssidx;
@@ -20775,19 +21156,19 @@ static int wl_cfg80211_set_pmk(struct wiphy *wiphy, struct net_device *dev,
 	pmk.key_len = conf->pmk_len;
 	if (pmk.key_len > sizeof(pmk.key)) {
 		ret = -EINVAL;
-		return ret;
+		goto exit;
 	}
 	pmk.flags = 0;
 	ret = memcpy_s(&pmk.key, sizeof(pmk.key), conf->pmk, conf->pmk_len);
 	if (ret) {
 		ret = -EINVAL;
-		return ret;
+		goto exit;
 	}
 
 	if ((bssidx = wl_get_bssidx_by_wdev(cfg, dev->ieee80211_ptr)) < 0) {
 		WL_ERR(("Find index failed\n"));
 		ret = -EINVAL;
-		return ret;
+		goto exit;
 	}
 
 	sec = wl_read_prof(cfg, dev, WL_PROF_SEC);
@@ -20805,18 +21186,20 @@ static int wl_cfg80211_set_pmk(struct wiphy *wiphy, struct net_device *dev,
 	if (ret) {
 		WL_ERR(("wl_cfg80211_set_pmk error:%d", ret));
 		ret = -EINVAL;
-		return ret;
+		goto exit;
 	} else {
 		WL_DBG(("pmk added for mac:"MACDBG"\n", MAC2STRDBG(conf->aa)));
 	}
-	return 0;
+exit:
+	bzero(&pmk, sizeof(pmk));
+	return ret;
 }
 
 static int wl_cfg80211_del_pmk(struct wiphy *wiphy, struct net_device *dev,
 	const u8 *aa)
 {
 	int err = BCME_OK;
-	struct cfg80211_pmksa pmksa;
+	struct cfg80211_pmksa pmksa = {0};
 
 	/* build up cfg80211_pmksa structure to use existing wl_cfg80211_update_pmksa API */
 	bzero(&pmksa, sizeof(pmksa));
@@ -22746,6 +23129,35 @@ wl_cfg80211_wips_event(uint16 misdeauth, char* bssid)
 }
 #endif /* WL_WIPSEVT */
 
+static void
+wl_attempt_recovery(struct bcm_cfg80211 *cfg, u32 reason)
+{
+	if ((reason == WL_STATE_SCANNING) &&
+			(wl_get_drv_status_all(cfg, SCANNING))) {
+		wl_cfgscan_cancel_scan(cfg);
+		WL_ERR(("force clear scanning state\n"));
+		wl_clr_drv_status_all(cfg, SCANNING);
+	}
+}
+
+static void
+wl_cfg80211_recovery_handler(struct work_struct *work)
+{
+	struct bcm_cfg80211 *cfg = NULL;
+	u32 cfg_hang_reason = HANG_REASON_UNKNOWN;
+
+	BCM_SET_CONTAINER_OF(cfg, work, struct bcm_cfg80211, recovery_work.work);
+
+	if (cfg->recovery_state) {
+		wl_attempt_recovery(cfg, cfg->recovery_state);
+		cfg_hang_reason = HANG_REASON_DS_SKIP_TIMEOUT;
+	}
+
+	WL_ERR(("**trigger hang event for recovery state:%d\n", cfg->recovery_state));
+	wl_cfg80211_handle_hang_event(bcmcfg_to_prmry_ndev(cfg),
+			cfg_hang_reason, DUMP_TYPE_CFG_VENDOR_TRIGGERED);
+}
+
 #define WL_DS(x)
 /*
  * This API checks whether its okay to enter DS.
@@ -22800,7 +23212,15 @@ bool wl_cfg80211_check_in_progress(struct net_device *dev)
 			WL_ERR(("DS skip threshold hit. reason:%d start_time:"
 					SEC_USEC_FMT" cur_time:"SEC_USEC_FMT"\n",
 					reason, GET_SEC_USEC(start_time), GET_SEC_USEC(curtime)));
-			ASSERT((0));
+
+			/* Force clear states and send a hang event */
+			cfg->recovery_state = reason;
+			if (!schedule_delayed_work(&cfg->recovery_work,
+				msecs_to_jiffies((const unsigned int)10))) {
+				/* Unexpected. If it happens, don't block suspend */
+				WL_ERR(("recovery work schedule failed!!\n"));
+				return false;
+			}
 		}
 		/* return true to skip suspend */
 		return true;
@@ -23366,6 +23786,7 @@ wl_cfg80211_spmk_pmkdb_del_spmk(struct bcm_cfg80211 *cfg, struct cfg80211_pmksa 
 		return;
 	}
 
+	bzero(&spmk_list->pmkid[i], sizeof(pmkid_v3_t));
 	for (; i < spmk_list->count - 1; i++) {
 		memcpy_s(&spmk_list->pmkid[i], sizeof(pmkid_v3_t),
 			&spmk_list->pmkid[i + 1], sizeof(pmkid_v3_t));
@@ -23911,6 +24332,165 @@ done:
 	return err;
 }
 #endif /* WL_MON_OWN_PKT */
+
+s32
+wl_cfg80211_set_netinfo_passphrase(struct bcm_cfg80211 *cfg,
+	struct net_device *ndev, const u8* passphrase, u8 len)
+{
+	struct net_info * _net_info = NULL;
+	int err = BCME_OK;
+
+	_net_info = wl_get_netinfo_by_netdev(cfg, ndev);
+	if (_net_info == NULL) {
+		WL_ERR(("net_info not found for iface %s", ndev->name));
+		err = BCME_ERROR;
+		goto done;
+	}
+
+	_net_info->passphrase_len = len;
+	err = memcpy_s(_net_info->passphrase, sizeof(_net_info->passphrase),
+		passphrase, len);
+	if (err != BCME_OK) {
+		WL_ERR(("Failed to copy passphrase err %d\n", err));
+		goto done;
+	}
+
+done:
+	return err;
+}
+
+/* Configure "wsec_info 0x108" IOVAR */
+s32
+wl_cfg80211_wsec_info_pmk(struct bcm_cfg80211 *cfg, struct net_device *ndev,
+	wl_wsec_info_pmk_info_t *pmk_info, uint16 pmk_info_len, uint8 action)
+{
+	int err = BCME_OK;
+
+	pmk_info->action = action;
+	err = wl_cfg80211_set_wsec_info(ndev, (uint32 *)pmk_info,
+		pmk_info_len, WL_WSEC_INFO_BSS_PMK_PASSPHRASE);
+
+	if (unlikely(err)) {
+		WL_ERR(("couldn't set[%d] passphrase (wsec_info %d)\n", action, err));
+	}
+
+	return err;
+}
+
+s32
+wl_cfg80211_config_passphrase(struct bcm_cfg80211 *cfg,
+	struct net_device *ndev, wl_config_passphrase_t *pp_config)
+{
+	wl_wsec_info_pmk_info_t *pmk_info = NULL;
+	uint16 buf_size = 0;
+	uint8 *data = NULL;
+	int err = BCME_OK;
+	uint16 avail_size = 0;
+	struct net_info *_net_info = wl_get_netinfo_by_netdev(cfg, ndev);
+
+	buf_size = sizeof(wl_wsec_info_pmk_info_t) +
+		pp_config->passphrase_len + pp_config->ssid_len;
+	buf_size = ALIGN_SIZE(buf_size, 4);
+
+	pmk_info = (wl_wsec_info_pmk_info_t *)MALLOCZ(cfg->osh, buf_size);
+	if (pmk_info == NULL) {
+		WL_ERR(("Failed to alloc memory for pmk_info\n"));
+		err = BCME_NOMEM;
+		goto done;
+	}
+
+	avail_size = buf_size - sizeof(wl_wsec_info_pmk_info_t);
+	bzero(pmk_info, buf_size);
+	pmk_info->version = WL_WSEC_PMK_INFO_VERSION;
+
+	/* Set data start ..after pmk_info struct */
+	data = (uint8*)(pmk_info + 1);
+
+	/* Copy SSID */
+	pmk_info->ssid.len = pp_config->ssid_len;
+	pmk_info->ssid.off = sizeof(wl_wsec_info_pmk_info_t);
+	err = memcpy_s(data, avail_size, pp_config->ssid,
+		pp_config->ssid_len);
+	if (err != BCME_OK) {
+		WL_ERR(("Failed to copy ssid err %d\n", err));
+		goto done;
+	}
+	data = data + pp_config->ssid_len;
+	avail_size -= pp_config->ssid_len;
+
+	/* Copy passphrase */
+	pmk_info->passphrase.len = pp_config->passphrase_len;
+	pmk_info->passphrase.off = sizeof(wl_wsec_info_pmk_info_t) + pp_config->ssid_len;
+	err = memcpy_s(data, avail_size,
+		pp_config->passphrase, pp_config->passphrase_len);
+	if (err != BCME_OK) {
+		WL_ERR(("Failed to copy passphrase err %d\n", err));
+		goto done;
+	}
+	data = data + pp_config->passphrase_len;
+	avail_size -= pp_config->passphrase_len;
+
+	/* Compare with earlier config and delete passphrase entry from firmware
+	 * if not matching and then add the new entry
+	*/
+	if (_net_info->passphrase_cfg_len && _net_info->passphrase_cfg &&
+		(buf_size != _net_info->passphrase_cfg_len ||
+		memcmp((uint8*)pmk_info, _net_info->passphrase_cfg, buf_size))) {
+		wl_wsec_info_pmk_info_t *pmk_del_info =
+			(wl_wsec_info_pmk_info_t *)_net_info->passphrase_cfg;
+		WL_INFORM_MEM(("New passphrase config received for iface %s."
+			"Delete earlier config before adding new one\n", ndev->name));
+		err = wl_cfg80211_wsec_info_pmk(cfg, ndev, pmk_del_info,
+			_net_info->passphrase_cfg_len, WL_WSEC_PMK_INFO_DEL);
+		if (unlikely(err)) {
+			WL_ERR(("couldn't delete passphrase err %d..continue and try to add new\n",
+				err));
+		}
+	}
+
+	err = wl_cfg80211_wsec_info_pmk(cfg, ndev, pmk_info, buf_size, WL_WSEC_PMK_INFO_ADD);
+
+	if (unlikely(err)) {
+		WL_ERR(("couldn't set passphrase (wsec_info %d)\n", err));
+		if (err == BCME_UNSUPPORTED) {
+			/* try legacy iovar */
+			wsec_pmk_t pmk;
+			(void)memset_s(&pmk, sizeof(wsec_pmk_t), 0x0,
+				sizeof(wsec_pmk_t));
+			pmk.key_len = htod16(pp_config->passphrase_len);
+			bcopy((const u8*)pp_config->passphrase, pmk.key,
+				pp_config->passphrase_len);
+			pmk.flags = htod16(WSEC_PASSPHRASE);
+
+			err = wldev_ioctl_set(ndev, WLC_SET_WSEC_PMK, &pmk,
+				sizeof(pmk));
+			if (unlikely(err)) {
+				WL_ERR(("couldn't set passphrase (wsec_pmk %d)\n", err));
+			} else {
+				WL_INFORM_MEM(("Passphrase set(wsec_pmk) for iface %s\n",
+					ndev->name));
+			}
+		}
+	} else {
+		WL_INFORM_MEM(("Passphrase set(wsec_info) for iface %s\n", ndev->name));
+		/* update the config */
+		if (_net_info->passphrase_cfg) {
+			MFREE(cfg->osh, _net_info->passphrase_cfg,
+				_net_info->passphrase_cfg_len);
+			_net_info->passphrase_cfg = NULL;
+		}
+		_net_info->passphrase_cfg = (uint8*)pmk_info;
+		_net_info->passphrase_cfg_len = buf_size;
+		_net_info->passphrase_len = 0;
+		return err;
+	}
+
+done:
+	if (pmk_info) {
+		MFREE(cfg->osh, pmk_info, buf_size);
+	}
+	return err;
+}
 
 chanspec_t
 wl_cfg80211_get_sta_chanspec(struct bcm_cfg80211 *cfg)

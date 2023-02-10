@@ -50,6 +50,14 @@
 #include <linux/platform_data/sscoredump.h>
 #endif /* DHD_COREDUMP */
 
+#define EXYNOS_PCIE_VENDOR_ID 0x144d
+#if defined(CONFIG_SOC_GOOGLE)
+#define EXYNOS_PCIE_DEVICE_ID 0xecec
+#define EXYNOS_PCIE_CH_NUM 0
+#else
+#error "Not supported platform"
+#endif /* CONFIG_SOC_GOOGLE */
+
 #ifdef CONFIG_BROADCOM_WIFI_RESERVED_MEM
 extern int dhd_init_wlan_mem(void);
 extern void *dhd_wlan_mem_prealloc(int section, unsigned long size);
@@ -68,9 +76,16 @@ static int wlan_host_wake_irq = 0;
 #endif /* CONFIG_BCMDHD_OOB_HOST_WAKE */
 #define WIFI_WLAN_HOST_WAKE_PROPNAME    "wl_host_wake"
 
+static int resched_streak = 0;
+static int resched_streak_max = 0;
+static uint64 last_resched_cnt_check_time_ns = 0;
+static uint64 last_affinity_update_time_ns = 0;
+/* force to switch to small core at beginning */
+static bool is_irq_on_big_core = TRUE;
+
+static int pcie_ch_num = EXYNOS_PCIE_CH_NUM;
 #if defined(CONFIG_SOC_GOOGLE)
 #define EXYNOS_PCIE_RC_ONOFF
-extern int pcie_ch_num;
 extern int exynos_pcie_pm_resume(int);
 extern void exynos_pcie_pm_suspend(int);
 extern int exynos_pcie_l1_exit(int ch_num);
@@ -195,57 +210,271 @@ dhd_wlan_init_mac_addr(void)
 #endif /* GET_CUSTOM_MAC_ENABLE */
 
 #if defined(SUPPORT_MULTIPLE_NVRAM) || defined(SUPPORT_MULTIPLE_CLMBLOB)
+enum {
+	CHIP_REV_SKU = 0,
+	CHIP_REV = 1,
+	CHIP_SKU = 2,
+	CHIP = 3,
+	REV_SKU = 4,
+	REV_ONLY = 5,
+	SKU_ONLY = 6,
+	NO_EXT_NAME = 7,
+	MAX_FILE_COUNT
+};
 
-#define CMDLINE_REVISION_KEY "androidboot.revision="
-#define CMDLINE_SKU_KEY "androidboot.hardware.sku="
+#define PLT_PATH "/chosen/plat"
 
-char val_revision[MAX_HW_INFO_LEN] = {0};
-char val_sku[MAX_HW_INFO_LEN] = {0};
+#ifndef CDB_PATH
+#define CDB_PATH "/chosen/config"
+#endif /* CDB_PATH */
+
+#define HW_SKU    "sku"
+#define HW_STAGE  "stage"
+#define HW_MAJOR  "major"
+#define HW_MINOR  "minor"
+
+char val_revision[MAX_HW_INFO_LEN] = "NA";
+char val_sku[MAX_HW_INFO_LEN] = "NA";
+
+typedef struct {
+    char hw_id[MAX_HW_INFO_LEN];
+    char sku[MAX_HW_INFO_LEN];
+} sku_info_t;
+
+sku_info_t sku_table[] = {
+	0
+};
+
+enum hw_stage_attr {
+	DEV = 1,
+	PROTO = 2,
+	EVT = 3,
+	DVT = 4,
+	PVT = 5,
+	MP = 6,
+	HW_STAGE_MAX
+};
+typedef struct platform_hw_info {
+	uint8 avail_bmap;
+	char ext_name[MAX_FILE_COUNT][MAX_HW_EXT_LEN];
+} platform_hw_info_t;
+platform_hw_info_t platform_hw_info;
+
+static void
+dhd_set_platform_ext_name(char *hw_rev, char* hw_sku)
+{
+	bzero(&platform_hw_info, sizeof(platform_hw_info_t));
+
+	if (strncmp(hw_rev, "NA", MAX_HW_INFO_LEN) != 0) {
+		if (strncmp(hw_sku, "NA", MAX_HW_INFO_LEN) != 0) {
+			snprintf(platform_hw_info.ext_name[REV_SKU], MAX_HW_EXT_LEN, "_%s_%s",
+				hw_rev, hw_sku);
+			setbit(&platform_hw_info.avail_bmap, REV_SKU);
+		}
+		snprintf(platform_hw_info.ext_name[REV_ONLY], MAX_HW_EXT_LEN, "_%s", hw_rev);
+		setbit(&platform_hw_info.avail_bmap, REV_ONLY);
+	}
+
+	if (strncmp(hw_sku, "NA", MAX_HW_INFO_LEN) != 0) {
+		snprintf(platform_hw_info.ext_name[SKU_ONLY], MAX_HW_EXT_LEN, "_%s", hw_sku);
+		setbit(&platform_hw_info.avail_bmap, SKU_ONLY);
+	}
+
+#ifdef USE_CID_CHECK
+	setbit(&platform_hw_info.avail_bmap, NO_EXT_NAME);
+#endif /* USE_CID_CHECK */
+
+	return;
+}
+
+void
+dhd_set_platform_ext_name_for_chip_version(char* chip_version)
+{
+	if (strncmp(val_revision, "NA", MAX_HW_INFO_LEN) != 0) {
+		if (strncmp(val_sku, "NA", MAX_HW_INFO_LEN) != 0) {
+			snprintf(platform_hw_info.ext_name[CHIP_REV_SKU], MAX_HW_EXT_LEN,
+				"%s_%s_%s", chip_version, val_revision, val_sku);
+			setbit(&platform_hw_info.avail_bmap, CHIP_REV_SKU);
+		}
+
+		snprintf(platform_hw_info.ext_name[CHIP_REV], MAX_HW_EXT_LEN, "%s_%s",
+			chip_version, val_revision);
+		setbit(&platform_hw_info.avail_bmap, CHIP_REV);
+	}
+	if (strncmp(val_sku, "NA", MAX_HW_INFO_LEN) != 0) {
+		snprintf(platform_hw_info.ext_name[CHIP_SKU], MAX_HW_EXT_LEN, "%s_%s",
+			chip_version, val_sku);
+		setbit(&platform_hw_info.avail_bmap, CHIP_SKU);
+	}
+
+	snprintf(platform_hw_info.ext_name[CHIP], MAX_HW_EXT_LEN, "%s", chip_version);
+	setbit(&platform_hw_info.avail_bmap, CHIP);
+
+	return;
+}
+
+static int
+dhd_check_file_exist(char* fname)
+{
+	int err = BCME_OK;
+#ifdef DHD_LINUX_STD_FW_API
+	const struct firmware *fw = NULL;
+#else
+	struct file *filep = NULL;
+	mm_segment_t fs;
+#endif /* DHD_LINUX_STD_FW_API */
+
+	if (fname == NULL) {
+		DHD_ERROR(("%s: ERROR fname is NULL \n", __FUNCTION__));
+		return BCME_ERROR;
+	}
+
+#ifdef DHD_LINUX_STD_FW_API
+	err = dhd_os_get_img_fwreq(&fw, fname);
+	if (err < 0) {
+		DHD_LOG_MEM(("dhd_os_get_img(Request Firmware API) error : %d\n",
+			err));
+		goto fail;
+	}
+#else
+	fs = get_fs();
+	set_fs(KERNEL_DS);
+
+	filep = dhd_filp_open(fname, O_RDONLY, 0);
+	if (IS_ERR(filep) || (filep == NULL)) {
+		DHD_LOG_MEM(("%s: Failed to open %s \n",  __FUNCTION__, fname));
+		err = BCME_NOTFOUND;
+		goto fail;
+	}
+#endif /* DHD_LINUX_STD_FW_API */
+
+fail:
+#ifdef DHD_LINUX_STD_FW_API
+	if (fw) {
+		dhd_os_close_img_fwreq(fw);
+	}
+#else
+	if (!IS_ERR(filep))
+		dhd_filp_close(filep, NULL);
+
+	set_fs(fs);
+#endif /* DHD_LINUX_STD_FW_API */
+	return err;
+}
+
+int
+dhd_get_platform_naming_for_nvram_clmblob_file(char *file_name)
+{
+	int i, error = BCME_OK;
+	char tmp_fname[MAX_FILE_LEN] = {0};
+
+	if (!platform_hw_info.avail_bmap) {
+		DHD_ERROR(("ext_name is not composed.\n"));
+		return BCME_ERROR;
+	}
+
+	for (i = 0; i < MAX_FILE_COUNT; i++) {
+		if (!isset(&platform_hw_info.avail_bmap, i)) {
+			continue;
+		}
+		memset_s(tmp_fname, MAX_FILE_LEN, 0, MAX_FILE_LEN);
+		snprintf(tmp_fname, MAX_FILE_LEN,
+			"%s%s", file_name, platform_hw_info.ext_name[i]);
+		error = dhd_check_file_exist(tmp_fname);
+		if (error == BCME_OK) {
+			DHD_LOG_MEM(("%02d path[%s]\n", i, tmp_fname));
+			strlcpy(file_name, tmp_fname, MAX_FILE_LEN);
+			break;
+		}
+	}
+	return error;
+}
 
 static int
 dhd_wlan_init_hardware_info(void)
 {
 
-	struct device_node *node;
-	char *cp;
-	const char *command_line = NULL;
-	char match_str[MAX_HW_INFO_LEN] = {0};
-	size_t len;
+	struct device_node *node = NULL;
+	const char *hw_sku = NULL;
+	int hw_stage = -1;
+	int hw_major = -1;
+	int hw_minor = -1;
+	int i;
 
-	node = of_find_node_by_path("/chosen");
+	node = of_find_node_by_path(PLT_PATH);
 	if (!node) {
-		DHD_ERROR(("Node not created under chosen\n"));
-		return -ENODEV;
+		DHD_ERROR(("Node not created under %s\n", PLT_PATH));
+		goto exit;
 	} else {
 
-		of_property_read_string(node, "bootargs", &command_line);
-		len = strlen(command_line);
-
-		cp = strnstr(command_line, CMDLINE_REVISION_KEY, len);
-		if (cp) {
-			sscanf(cp, CMDLINE_REVISION_KEY"%s", val_revision);
+		if (of_property_read_u32(node, HW_STAGE, &hw_stage)) {
+			DHD_ERROR(("%s: Failed to get hw stage\n", __FUNCTION__));
+			goto exit;
 		}
 
-		cp = strnstr(command_line, CMDLINE_SKU_KEY, len);
-		if (cp) {
-			sscanf(cp, CMDLINE_SKU_KEY"%s", match_str);
-			if (strcmp(match_str, "G9S9B") == 0 ||
-				strcmp(match_str, "G8V0U") == 0 ||
-				strcmp(match_str, "GFQM1") == 0) {
-				strcpy(val_sku, "MMW");
-			} else if (strcmp(match_str, "GR1YH") == 0 ||
-				strcmp(match_str, "GF5KQ") == 0 ||
-				strcmp(match_str, "GPQ72") == 0) {
-				strcpy(val_sku, "JPN");
-			} else if (strcmp(match_str, "GB7N6") == 0 ||
-				strcmp(match_str, "GLU0G") == 0 ||
-				strcmp(match_str, "GNA8F") == 0) {
-				strcpy(val_sku, "ROW");
-			} else {
-				strcpy(val_sku, "NA");
-			}
+		if (of_property_read_u32(node, HW_MAJOR, &hw_major)) {
+			DHD_ERROR(("%s: Failed to get hw major\n", __FUNCTION__));
+			goto exit;
+		}
+
+		if (of_property_read_u32(node, HW_MINOR, &hw_minor)) {
+			DHD_ERROR(("%s: Failed to get hw minor\n", __FUNCTION__));
+			goto exit;
+		}
+
+		switch (hw_stage) {
+			case DEV:
+				snprintf(val_revision, MAX_HW_INFO_LEN, "DEV%d.%d",
+					hw_major, hw_minor);
+				break;
+			case PROTO:
+				snprintf(val_revision, MAX_HW_INFO_LEN, "PROTO%d.%d",
+					hw_major, hw_minor);
+				break;
+			case EVT:
+				snprintf(val_revision, MAX_HW_INFO_LEN, "EVT%d.%d",
+					hw_major, hw_minor);
+				break;
+			case DVT:
+				snprintf(val_revision, MAX_HW_INFO_LEN, "DVT%d.%d",
+					hw_major, hw_minor);
+				break;
+			case PVT:
+				snprintf(val_revision, MAX_HW_INFO_LEN, "PVT%d.%d",
+					hw_major, hw_minor);
+				break;
+			case MP:
+				snprintf(val_revision, MAX_HW_INFO_LEN, "MP%d.%d",
+					hw_major, hw_minor);
+				break;
+			default:
+				strcpy(val_revision, "NA");
+				break;
 		}
 	}
+
+	node = of_find_node_by_path(CDB_PATH);
+	if (!node) {
+		DHD_ERROR(("Node not created under %s\n", CDB_PATH));
+		goto exit;
+	} else {
+
+		if (of_property_read_string(node, HW_SKU, &hw_sku)) {
+			DHD_ERROR(("%s: Failed to get hw sku\n", __FUNCTION__));
+			goto exit;
+		}
+
+		for (i = 0; i < ARRAYSIZE(sku_table); i ++) {
+			if (strcmp(hw_sku, sku_table[i].hw_id) == 0) {
+				strcpy(val_sku, sku_table[i].sku);
+				break;
+			}
+		}
+		DHD_ERROR(("%s: hw_sku is %s, val_sku is %s\n", __FUNCTION__, hw_sku, val_sku));
+	}
+
+exit:
+	dhd_set_platform_ext_name(val_revision, val_sku);
 
 	return 0;
 }
@@ -391,6 +620,162 @@ dhd_wlan_set_carddetect(int val)
 	return 0;
 }
 
+#include <linux/exynos-pci-noti.h>
+extern int exynos_pcie_register_event(struct exynos_pcie_register_event *reg);
+extern int exynos_pcie_deregister_event(struct exynos_pcie_register_event *reg);
+
+#include <dhd_plat.h>
+
+typedef struct dhd_plat_info {
+	struct exynos_pcie_register_event pcie_event;
+	struct exynos_pcie_notify pcie_notify;
+	struct pci_dev *pdev;
+} dhd_plat_info_t;
+
+static dhd_pcie_event_cb_t g_pfn = NULL;
+
+uint32 dhd_plat_get_info_size(void)
+{
+	return sizeof(dhd_plat_info_t);
+}
+
+void plat_pcie_notify_cb(struct exynos_pcie_notify *pcie_notify)
+{
+	struct pci_dev *pdev;
+
+	if (pcie_notify == NULL) {
+		pr_err("%s(): Invalid argument to Platform layer call back \r\n", __func__);
+		return;
+	}
+
+	if (g_pfn) {
+		pdev = (struct pci_dev *)pcie_notify->user;
+		pr_err("%s(): Invoking DHD call back with pdev %p \r\n",
+				__func__, pdev);
+		(*(g_pfn))(pdev);
+	} else {
+		pr_err("%s(): Driver Call back pointer is NULL \r\n", __func__);
+	}
+	return;
+}
+
+int dhd_plat_pcie_register_event(void *plat_info, struct pci_dev *pdev, dhd_pcie_event_cb_t pfn)
+{
+		dhd_plat_info_t *p = plat_info;
+
+		if ((p == NULL) || (pdev == NULL) || (pfn == NULL)) {
+			pr_err("%s(): Invalid argument p %p, pdev %p, pfn %p\r\n",
+				__func__, p, pdev, pfn);
+			return -1;
+		}
+		g_pfn = pfn;
+		p->pdev = pdev;
+#ifdef CPL_TIMEOUT_RECOVERY
+		p->pcie_event.events = EXYNOS_PCIE_EVENT_LINKDOWN | EXYNOS_PCIE_EVENT_CPL_TIMEOUT;
+#else
+		p->pcie_event.events = EXYNOS_PCIE_EVENT_LINKDOWN;
+#endif /* CPL_TIMEOUT_RECOVERY */
+		p->pcie_event.user = pdev;
+		p->pcie_event.mode = EXYNOS_PCIE_TRIGGER_CALLBACK;
+		p->pcie_event.callback = plat_pcie_notify_cb;
+		exynos_pcie_register_event(&p->pcie_event);
+		pr_err("%s(): Registered Event PCIe event pdev %p \r\n", __func__, pdev);
+		return 0;
+}
+
+void dhd_plat_pcie_deregister_event(void *plat_info)
+{
+	dhd_plat_info_t *p = plat_info;
+	if (p) {
+		exynos_pcie_deregister_event(&p->pcie_event);
+	}
+	return;
+}
+
+static int
+set_affinity(unsigned int irq, const struct cpumask *cpumask)
+{
+#ifdef BCMDHD_MODULAR
+	return irq_set_affinity_hint(irq, cpumask);
+#else
+	return irq_set_affinity(irq, cpumask);
+#endif
+}
+
+static void
+irq_affinity_hysteresis_control(struct pci_dev *pdev, int resched_streak_max,
+	uint64 curr_time_ns)
+{
+	int err = 0;
+	bool has_recent_affinity_update = (curr_time_ns - last_affinity_update_time_ns)
+		< (AFFINITY_UPDATE_MIN_PERIOD_SEC * NSEC_PER_SEC);
+	if (!pdev) {
+		DHD_ERROR(("%s : pdev is NULL\n", __FUNCTION__));
+		return;
+	}
+
+	if (!is_irq_on_big_core && (resched_streak_max >= RESCHED_STREAK_MAX_HIGH) &&
+		!has_recent_affinity_update) {
+		err = set_affinity(pdev->irq, cpumask_of(IRQ_AFFINITY_BIG_CORE));
+		if (!err) {
+			is_irq_on_big_core = TRUE;
+			last_affinity_update_time_ns = curr_time_ns;
+			DHD_INFO(("%s switches to big core successfully\n", __FUNCTION__));
+		} else {
+			DHD_ERROR(("%s switches to big core unsuccessfully!\n", __FUNCTION__));
+		}
+	}
+	if (is_irq_on_big_core && (resched_streak_max <= RESCHED_STREAK_MAX_LOW) &&
+		!has_recent_affinity_update) {
+		err = set_affinity(pdev->irq, cpumask_of(IRQ_AFFINITY_SMALL_CORE));
+		if (!err) {
+			is_irq_on_big_core = FALSE;
+			last_affinity_update_time_ns = curr_time_ns;
+			DHD_INFO(("%s switches to all cores successfully\n", __FUNCTION__));
+		} else {
+			DHD_ERROR(("%s switches to all cores unsuccessfully\n", __FUNCTION__));
+		}
+	}
+}
+
+/*
+ * DHD Core layer reports whether the bottom half is getting rescheduled or not
+ * resched = 1, BH is getting rescheduled.
+ * resched = 0, BH is NOT getting rescheduled.
+ * resched is used to detect bottom half load and configure IRQ affinity dynamically
+ */
+void dhd_plat_report_bh_sched(void *plat_info, int resched)
+{
+	dhd_plat_info_t *p = plat_info;
+	uint64 curr_time_ns;
+	uint64 time_delta_ns;
+
+	if (resched > 0) {
+		resched_streak++;
+		return;
+	}
+
+	if (resched_streak > resched_streak_max) {
+		resched_streak_max = resched_streak;
+	}
+	resched_streak = 0;
+
+	curr_time_ns = OSL_LOCALTIME_NS();
+	time_delta_ns = curr_time_ns - last_resched_cnt_check_time_ns;
+	if (time_delta_ns < (RESCHED_CNT_CHECK_PERIOD_SEC * NSEC_PER_SEC)) {
+		return;
+	}
+	last_resched_cnt_check_time_ns = curr_time_ns;
+
+	DHD_INFO(("%s resched_streak_max=%d\n",
+		__FUNCTION__, resched_streak_max));
+
+	irq_affinity_hysteresis_control(p->pdev, resched_streak_max, curr_time_ns);
+
+	resched_streak_max = 0;
+	return;
+}
+
 #ifdef BCMSDIO
 static int dhd_wlan_get_wake_irq(void)
 {
@@ -406,6 +791,13 @@ dhd_get_wlan_oob_gpio(void)
 		gpio_get_value(wlan_host_wake_up) : -1;
 }
 EXPORT_SYMBOL(dhd_get_wlan_oob_gpio);
+int
+dhd_get_wlan_oob_gpio_number(void)
+{
+	return gpio_is_valid(wlan_host_wake_up) ?
+		wlan_host_wake_up : -1;
+}
+EXPORT_SYMBOL(dhd_get_wlan_oob_gpio_number);
 #endif /* CONFIG_BCMDHD_OOB_HOST_WAKE && CONFIG_BCMDHD_GET_OOB_STATE */
 
 struct resource dhd_wlan_resources = {
@@ -512,6 +904,67 @@ dhd_wlan_deinit(void)
 #endif /* DHD_COREDUMP */
 
 	return 0;
+}
+
+void dhd_plat_l1ss_ctrl(bool ctrl)
+{
+#if defined(CONFIG_SOC_GOOGLE)
+	DHD_CONS_ONLY(("%s: Control L1ss RC side %d \n", __FUNCTION__, ctrl));
+	exynos_pcie_rc_l1ss_ctrl(ctrl, PCIE_L1SS_CTRL_WIFI, 1);
+#endif /* CONFIG_SOC_GOOGLE */
+	return;
+}
+
+void dhd_plat_l1_exit_io(void)
+{
+#if defined(DHD_PCIE_L1_EXIT_DURING_IO)
+	exynos_pcie_l1_exit(pcie_ch_num);
+#endif /* DHD_PCIE_L1_EXIT_DURING_IO */
+	return;
+}
+
+void dhd_plat_l1_exit(void)
+{
+	exynos_pcie_l1_exit(pcie_ch_num);
+	return;
+}
+
+int dhd_plat_pcie_suspend(void *plat_info)
+{
+	exynos_pcie_pm_suspend(pcie_ch_num);
+	return 0;
+}
+
+int dhd_plat_pcie_resume(void *plat_info)
+{
+	int ret = 0;
+	ret = exynos_pcie_pm_resume(pcie_ch_num);
+	is_irq_on_big_core = true;
+	return ret;
+}
+
+void dhd_plat_pin_dbg_show(void *plat_info)
+{
+#ifdef PRINT_WAKEUP_GPIO_STATUS
+	exynos_pin_dbg_show(dhd_get_wlan_oob_gpio_number(), "gpa0");
+#endif /* PRINT_WAKEUP_GPIO_STATUS */
+}
+
+void dhd_plat_pcie_register_dump(void *plat_info)
+{
+#ifdef EXYNOS_PCIE_DEBUG
+	exynos_pcie_register_dump(1);
+#endif /* EXYNOS_PCIE_DEBUG */
+}
+
+uint32 dhd_plat_get_rc_vendor_id(void)
+{
+	return EXYNOS_PCIE_VENDOR_ID;
+}
+
+uint32 dhd_plat_get_rc_device_id(void)
+{
+	return EXYNOS_PCIE_DEVICE_ID;
 }
 
 #ifndef BCMDHD_MODULAR

@@ -675,7 +675,9 @@ enum dhd_hang_reason {
 	HANG_REASON_UNKNOWN				= 0x8807,
 	HANG_REASON_PCIE_LINK_DOWN_EP_DETECT		= 0x8808,
 	HANG_REASON_PCIE_CTO_DETECT			= 0x8809,
-	HANG_REASON_MAX					= 0x880A
+	HANG_REASON_DS_SKIP_TIMEOUT			= 0x880A,
+	HANG_REASON_MAX					= 0x880B
+
 };
 
 #define WLC_E_DEAUTH_MAX_REASON 0x0FFF
@@ -1978,6 +1980,12 @@ typedef struct dhd_pub {
 #ifdef SUPPORT_OTA_UPDATE
 	ota_update_info_t ota_update_info;
 #endif /* SUPPORT_OTA_UPDATE */
+#ifdef DHD_WAKE_STATUS
+	int evtlog_cnt;
+#endif /* DHD_WAKE_STATUS */
+	/* Pointer to Platform Layer */
+	void *plat_info;
+	uint32 plat_info_size;
 } dhd_pub_t;
 
 #if defined(__linux__)
@@ -2586,6 +2594,7 @@ extern void dhd_bus_wakeup_work(dhd_pub_t *dhdp);
 #define MAX_FEATURE_SET_CONCURRRENT_GROUPS  3
 
 #if defined(linux) || defined(LINUX) || defined(OEM_ANDROID)
+extern int dhd_dev_indoor_cfg(struct net_device *dev, u8 enable);
 extern int dhd_dev_get_feature_set(struct net_device *dev);
 extern int dhd_dev_get_feature_set_matrix(struct net_device *dev, int num);
 extern int dhd_dev_cfg_rand_mac_oui(struct net_device *dev, uint8 *oui);
@@ -3356,6 +3365,12 @@ extern int dngl_xtalfreq;
 #ifdef SOFTAP
 extern char fw_path2[MOD_PARAM_PATHLEN];
 #endif
+
+#if defined(SUPPORT_MULTIPLE_NVRAM) || defined(SUPPORT_MULTIPLE_CLMBLOB)
+#define MAX_HW_INFO_LEN   10u
+#define MAX_HW_EXT_LEN    (MAX_HW_INFO_LEN * 2)
+#define MAX_FILE_LEN      90u
+#endif /* SUPPORT_MULTIPLE_NVRAM || SUPPORT_MULTIPLE_CLMBLOB */
 
 #if defined(CUSTOMER_HW4)
 #define VENDOR_PATH "/vendor"
