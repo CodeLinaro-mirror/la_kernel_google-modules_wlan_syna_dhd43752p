@@ -421,6 +421,14 @@ s32 wl_inform_single_bss(struct bcm_cfg80211 *cfg, wl_bss_info_t *bi, bool updat
 	if (unlikely(!cbss)) {
 		WL_ERR(("cfg80211_inform_bss_frame error bssid " MACDBG " channel %d \n",
 			MAC2STRDBG((u8*)(&bi->BSSID)), notif_bss_info->channel));
+		WL_ERR(("SSID : \"%s\", rssi %d, fc : 0x04%x, "
+			"capability : 0x04%x, beacon_int : 0x04%x, "
+			"mgmt_type %d, frame_len %d, freq %d, "
+			"band %d, center_freq %d, freq_offset %d\n",
+			tmp_buf, notif_bss_info->rssi, mgmt->frame_control,
+			mgmt->u.probe_resp.capab_info, mgmt->u.probe_resp.beacon_int,
+			mgmt_type, notif_bss_info->frame_len, freq,
+			channel->band, channel->center_freq, channel->freq_offset));
 		err = -EINVAL;
 		goto out_err;
 	}
@@ -3891,6 +3899,22 @@ static void wl_scan_timeout(unsigned long data)
 		return;
 	}
 
+#ifdef BCMPCIE
+	/* Defer timer if D3 ACKed */
+	if (dhd_pcie_check_lps_d3_acked(dhdp)) {
+		WL_ERR(("D3 acked, defer the timer\n"));
+		mutex_lock(&cfg->scan_sync);
+		/* Defer the timer 100ms */
+		mod_timer(&cfg->scan_timeout,
+			jiffies + msecs_to_jiffies(100));
+		mutex_unlock(&cfg->scan_sync);
+		return;
+	}
+#endif /* BCMPCIE */
+
+	/* Wake lock 300ms to avoid suspending */
+	DHD_OS_SCAN_WAKE_LOCK_TIMEOUT(dhdp, 300);
+
 	if (dhdp->memdump_enabled) {
 		dhdp->hang_reason = HANG_REASON_SCAN_TIMEOUT;
 	}
@@ -3996,6 +4020,10 @@ static void wl_scan_timeout(unsigned long data)
 #ifdef DHD_FW_COREDUMP
 	if (!dhd_bus_get_linkdown(dhdp) && dhdp->memdump_enabled) {
 		dhdp->memdump_type = DUMP_TYPE_SCAN_TIMEOUT;
+#ifdef DHD_SSSR_DUMP
+		WL_ERR(("Set collect_sssr as TRUE\n"));
+		dhdp->collect_sssr = TRUE;
+#endif /* DHD_SSSR_DUMP */
 		dhd_bus_mem_dump(dhdp);
 	}
 	/*

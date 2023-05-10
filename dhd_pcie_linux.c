@@ -2331,6 +2331,7 @@ irqreturn_t
 dhdpcie_isr(int irq, void *arg)
 {
 	dhd_bus_t *bus = (dhd_bus_t*)arg;
+	bus->prev_isr_entry_time = bus->isr_entry_time;
 	bus->isr_entry_time = OSL_LOCALTIME_NS();
 	if (!dhdpcie_bus_isr(bus)) {
 		DHD_LOG_MEM(("%s: dhdpcie_bus_isr returns with FALSE\n", __FUNCTION__));
@@ -2835,6 +2836,7 @@ void dhdpcie_oob_intr_set(dhd_bus_t *bus, bool enable)
 static irqreturn_t wlan_oob_irq_isr(int irq, void *data)
 {
 	dhd_bus_t *bus = (dhd_bus_t *)data;
+	dhdpcie_oob_intr_set(bus, FALSE);
 	DHD_TRACE(("%s: IRQ ISR\n", __FUNCTION__));
 	bus->last_oob_irq_isr_time = OSL_LOCALTIME_NS();
 	return IRQ_WAKE_THREAD;
@@ -2845,11 +2847,11 @@ static irqreturn_t wlan_oob_irq(int irq, void *data)
 {
 	dhd_bus_t *bus;
 	bus = (dhd_bus_t *)data;
-	dhdpcie_oob_intr_set(bus, FALSE);
 #ifdef DHD_USE_PCIE_OOB_THREADED_IRQ
 	DHD_TRACE(("%s: IRQ Thread\n", __FUNCTION__));
 	bus->last_oob_irq_thr_time = OSL_LOCALTIME_NS();
 #else
+	dhdpcie_oob_intr_set(bus, FALSE);
 	DHD_TRACE(("%s: IRQ ISR\n", __FUNCTION__));
 	bus->last_oob_irq_isr_time = OSL_LOCALTIME_NS();
 #endif /* DHD_USE_PCIE_OOB_THREADED_IRQ */
@@ -3212,7 +3214,7 @@ bool dhd_runtimepm_state(dhd_pub_t *dhd)
 			/* Since one of the contexts are busy (TX, IOVAR or RX)
 			 * we should not suspend
 			 */
-			DHD_ERROR(("%s : bus is active with dhd_bus_busy_state = 0x%x\n",
+			DHD_TRACE(("%s : bus is active with dhd_bus_busy_state = 0x%x\n",
 				__FUNCTION__, dhd->dhd_bus_busy_state));
 			return FALSE;
 		}
@@ -3230,12 +3232,15 @@ bool dhd_runtimepm_state(dhd_pub_t *dhd)
 bool dhd_runtime_bus_wake(dhd_bus_t *bus, bool wait, void *func_addr)
 {
 	unsigned long flags;
-	bus->idlecount = 0;
 	DHD_TRACE(("%s : enter\n", __FUNCTION__));
-	if (bus->dhd == NULL) {
+
+	if (bus == NULL || bus->dhd == NULL) {
 		DHD_INFO(("%s : dhd is NULL\n", __FUNCTION__));
 		return FALSE;
 	}
+
+	bus->idlecount = 0;
+
 	if (bus->dhd->up == FALSE) {
 		DHD_INFO(("%s : dhd is not up\n", __FUNCTION__));
 		return FALSE;
